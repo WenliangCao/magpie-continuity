@@ -16,8 +16,13 @@ export function onProvider(body, ctx) {
     if (!Array.isArray(body?.input))
         return;
     const trigger = body.input.at(-1)?.type === 'compaction_trigger';
-    if (!gpt && !(trigger && provider && Array.isArray(options.textProviders) && options.textProviders.includes(provider.id)))
-        return;
+    if (!gpt) {
+        if (!trigger || !provider)
+            return;
+        const match = (ids) => Array.isArray(ids) && ids.includes(provider.id);
+        if (!match(options.textProviders) && !match(options.configuredProviders))
+            return;
+    }
     const shorter = gpt && options.foldHistory !== false ? fold(body, options) : undefined;
     if (!trigger)
         return shorter;

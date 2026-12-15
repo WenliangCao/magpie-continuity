@@ -52,6 +52,7 @@ export interface Options {
   filterBlanks?: boolean
   foldHistory?: boolean
   textProviders?: string[]
+  configuredProviders?: string[]
   logCounts?: boolean
 }
 export interface Pending {
