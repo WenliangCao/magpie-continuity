@@ -1,0 +1,46 @@
+{
+  "name": "magpie-continuity",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "description": "Keep long Codex conversations resumable and remove blank progress rows on GPT Responses routes.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WenliangCao/magpie-continuity.git"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "codex",
+    "responses"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.js",
+    "bench": "node test/bench.js"
+  },
+  "magpie": {
+    "name": "长聊续航 · Continuity",
+    "middleware": "./dist/middleware.js",
+    "summary": {
+      "zh": "合并旧轮次，保留近期工具记录。支持中断后继续、跨 GPT 供应商续聊，过滤纯空白进度消息。",
+      "en": "Fold older turns, keep recent tool pairs, resume across GPT routes and hide blank Codex progress rows."
+    },
+    "options": {
+      "maxTurns": 85,
+      "keepTurns": 30,
+      "filterBlanks": true,
+      "foldHistory": true,
+      "textProviders": []
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  }
+}

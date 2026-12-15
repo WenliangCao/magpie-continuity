@@ -1,0 +1,39 @@
+import { fold } from './history.js';
+import { isGPT } from './model.js';
+import { cleanOutput, progress } from './progress.js';
+import { startSummary, compactEvent, compactResponse } from './compact.js';
+export function onProvider(body, ctx) {
+    // A retry can select a different provider and a different model family.
+    const { state, provider, options = {} } = ctx;
+    state.filter = false;
+    state.summary = undefined;
+    state.hidden = undefined;
+    state.pending = undefined;
+    if (ctx.agent !== 'codex' || ctx.protocol !== 'responses')
+        return;
+    const gpt = isGPT(provider?.model || ctx.model || '');
+    state.filter = gpt && options.filterBlanks !== false;
+    if (!Array.isArray(body?.input))
+        return;
+    const trigger = body.input.at(-1)?.type === 'compaction_trigger';
+    if (!gpt && !(trigger && provider && Array.isArray(options.textProviders) && options.textProviders.includes(provider.id)))
+        return;
+    const shorter = gpt && options.foldHistory !== false ? fold(body, options) : undefined;
+    if (!trigger)
+        return shorter;
+    state.summary = { id: 'cmp_continuity', items: [] };
+    return startSummary(shorter || body, gpt);
+}
+export function onEvent(event, ctx) {
+    const { state } = ctx;
+    if (state.summary)
+        return compactEvent(event, state.summary);
+    if (state.filter)
+        return progress(event, state);
+}
+export function onResponse(body, ctx) {
+    if (ctx.state.summary)
+        return compactResponse(body);
+    if (ctx.state.filter)
+        return cleanOutput(body);
+}
