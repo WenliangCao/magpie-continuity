@@ -71,6 +71,26 @@ test('skip partial histories, other agents, non-GPT models and disabled flags', 
   }
 })
 
+test('foldProviders limits history folding to listed providers while preserving blank filter and /compact', () => {
+  const b = pairs(105)
+  const listed = {...context('gpt-6.3-astra', {foldProviders: ['capped']}), provider: {id: 'capped', model: 'gpt-6.3-astra'}}
+  const unlisted = {...context('gpt-6.3-astra', {foldProviders: ['capped']}), provider: {id: 'uncapped', model: 'gpt-6.3-astra'}}
+  const emptyList = {...context('gpt-6.3-astra', {foldProviders: []}), provider: {id: 'capped', model: 'gpt-6.3-astra'}}
+  const disabled = {...context('gpt-6.3-astra', {foldHistory: false, foldProviders: ['capped']}), provider: {id: 'capped', model: 'gpt-6.3-astra'}}
+
+  assert.equal(calls(onProvider(b, listed)).length, 50)
+  assert.equal(onProvider(b, unlisted), undefined)
+  assert.equal(onProvider(b, emptyList), undefined)
+  assert.equal(onProvider(b, disabled), undefined)
+
+  // Blank progress filtering and explicit /compact still work on uncapped providers without folding history.
+  assert.deepEqual(onResponse({output: [message('  '), message('ok')]}, unlisted).output, [message('ok')])
+  const compactReq = {...b, input: [...b.input, trigger]}
+  const summaryReq = onProvider(compactReq, unlisted)
+  assert.equal(calls(summaryReq).length, 105)
+  assert.equal(summaryReq.tool_choice, 'none')
+})
+
 test('provider retry clears per-request progress and compaction state', () => {
   const c = context('ChatGPT-4o-latest')
   assert.ok(onProvider({input:[trigger]},c))

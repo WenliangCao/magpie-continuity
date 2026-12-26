@@ -51,9 +51,11 @@ export interface Options {
   keepTurns?: number
   filterBlanks?: boolean
   foldHistory?: boolean
+  foldProviders?: string[]
   textProviders?: string[]
   configuredProviders?: string[]
   logCounts?: boolean
+  port?: number
 }
 export interface Pending {
   start: StreamEvent

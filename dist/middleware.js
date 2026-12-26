@@ -2,6 +2,13 @@ import { fold } from './history.js';
 import { isGPT } from './model.js';
 import { cleanOutput, progress } from './progress.js';
 import { startSummary, compactEvent, compactResponse } from './compact.js';
+function shouldFold(providerId, options) {
+    if (options.foldHistory === false)
+        return false;
+    if (!Array.isArray(options.foldProviders))
+        return true;
+    return typeof providerId === 'string' && options.foldProviders.includes(providerId);
+}
 export function onProvider(body, ctx) {
     // A retry can select a different provider and a different model family.
     const { state, provider, options = {} } = ctx;
@@ -23,7 +30,7 @@ export function onProvider(body, ctx) {
         if (!match(options.textProviders) && !match(options.configuredProviders))
             return;
     }
-    const shorter = gpt && options.foldHistory !== false ? fold(body, options) : undefined;
+    const shorter = gpt && shouldFold(provider?.id, options) ? fold(body, options) : undefined;
     if (!trigger)
         return shorter;
     state.summary = { id: 'cmp_continuity', items: [] };

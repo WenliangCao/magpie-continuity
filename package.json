@@ -1,9 +1,10 @@
 {
   "name": "magpie-continuity",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "private": true,
-  "description": "Keep long Codex conversations resumable and remove blank progress rows on GPT Responses routes.",
+  "main": "./dist/service.js",
+  "description": "Keep long Codex conversations resumable, probe upstream turn limits, and remove blank progress rows on GPT Responses routes.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/WenliangCao/magpie-continuity.git"
@@ -24,19 +25,35 @@
     "name": "长聊续航 · Continuity",
     "middleware": "./dist/middleware.js",
     "summary": {
-      "zh": "合并旧轮次，保留近期工具记录。支持中断后继续、跨 GPT 供应商续聊，过滤纯空白进度消息。",
-      "en": "Fold older turns, keep recent tool pairs, resume across GPT routes and hide blank Codex progress rows."
+      "zh": "检测上游 100 轮限制并仅对受限渠道折叠旧轮次，支持跨 GPT 供应商续聊与空白进度过滤。",
+      "en": "Probe upstream turn limits, selectively fold capped GPT routes, resume across providers and hide blank Codex progress rows."
     },
+    "page": {
+      "title": "Continuity",
+      "titles": {
+        "zh": "长聊续航",
+        "zh-TW": "長聊續航"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 3486,
+        "option": "port"
+      }
+    },
+    "permissions": [],
     "options": {
       "maxTurns": 85,
       "keepTurns": 30,
       "filterBlanks": true,
       "foldHistory": true,
-      "textProviders": []
+      "textProviders": [],
+      "port": 3486
     }
   },
   "files": [
     "dist",
+    "page",
     "README.md"
   ],
   "devDependencies": {

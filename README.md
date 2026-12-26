@@ -1,6 +1,30 @@
 # 长聊续航 · Magpie Continuity
 
-一个 Magpie 网关插件，同时处理 Codex 长对话续接和空白进度消息。按路由实际选中的 GPT 模型识别，支持直连、自动路由与自定义组。使用 strict TypeScript 开发，仓库内附可直接加载的 JavaScript。中间件没有第三方运行时依赖。
+一个 Magpie 网关插件，同时提供**上游 100 轮限制探测**、**按供应商白名单精准折叠旧历史**、Codex 长对话续接和空白进度消息过滤。按路由实际选中的 GPT 模型识别，支持直连、自动路由与自定义组。使用 strict TypeScript 开发，仓库内附可直接加载的 JavaScript，零第三方运行时依赖。
+
+## 为什么需要探测再加入 `foldProviders`
+
+并非所有中转站都卡 100 轮上限：对**不卡轮数**的上游做历史折叠反而会清掉早期工具输出与 Prompt 缓存，让长任务体验变差。建议先探测，再仅把真正卡轮数或静默截断历史的供应商加入 `foldProviders`；其余渠道仍可正常享受空白进度过滤与 `/compact` 续聊，且保留完整原生上下文。
+
+### 方式一：在 Magpie 界面一键检测（推荐）
+
+启用插件后，从 Magpie 侧栏进入 **「长聊续航」** 页面（由本机 `127.0.0.1:3486` 服务提供，支持桌面端与 `magpie web`）：
+
+1. 点击 **「检测所有上游」**，对每个已启用的 GPT Responses 渠道发送 `1 轮存活对照 + 105 轮极短消息 + 105 次极短工具调用`（带首轮口令校验，单次仅消耗约 1.5k–5k 输入 token，绕过本插件折叠中间件）。
+2. 页面会自动判定每个渠道属于 **卡轮数 / 静默截断（建议加入）**、**不卡（无需加入）** 或 **鉴权失败 / 暂不可用（保持原状）**，并预勾选建议项。
+3. 核对勾选后点击 **「应用勾选到 foldProviders」**，即刻热生效。
+
+### 方式二：在终端运行探测命令
+
+```sh
+SETUP="${XDG_CONFIG_HOME:-$HOME/.config}/magpie/plugins/node_modules/magpie-continuity/dist/setup.js"
+# 仅检测并输出推荐列表（不修改配置）
+node "$SETUP" probe
+# 检测并自动把受限渠道写入 foldProviders（不可用/鉴权失败的渠道保持原状）
+node "$SETUP" probe --apply
+# 可选：指定部分供应商、轮数或 JSON 输出
+node "$SETUP" probe --provider keyruo,chatflowsai --turns 105 --json
+```
 
 ## 安装
 
@@ -73,10 +97,12 @@ node "$SETUP" apply
 | `maxTurns` | `85` | 折叠阈值，整数 4 至 99 |
 | `keepTurns` | `30` | 近期保留目标，应大于零且小于阈值。工具配对优先 |
 | `filterBlanks` | `true` | 过滤空白进度 |
-| `foldHistory` | `true` | 折叠旧历史。关闭后仍会处理显式压缩请求 |
-| `textProviders` | `[]` | 手动配置的混合供应商 ID |
+| `foldHistory` | `true` | 折叠旧历史总开关。关闭后仍会处理显式压缩请求 |
+| `foldProviders` | *(未设置)* | 仅对该数组内的供应商 ID 折叠旧历史；未设置时向后兼容为折叠全部 GPT 渠道；设为空数组 `[]` 表示全部不折叠。建议通过探测页面或 `setup.js probe --apply` 生成 |
+| `textProviders` | `[]` | 手动配置的混合供应商 ID（非 GPT 模型显式 `/compact` 摘要回退） |
 | `configuredProviders` | `[]` | 由批量配置工具维护的供应商 ID |
 | `logCounts` | `false` | 在本地记录折叠前后计数，插件不记录消息正文 |
+| `port` | `3486` | 探测页面本机回环服务端口（仅监听 `127.0.0.1`） |
 
 ## 适用范围与回退
 

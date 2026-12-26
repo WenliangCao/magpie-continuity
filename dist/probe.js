@@ -1,0 +1,514 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { isGPT } from './model.js';
+const DEFAULT_GATEWAY = 'http://127.0.0.1:3425';
+const DEFAULT_TURNS = 105;
+const DEFAULT_TIMEOUT_MS = 45000;
+const DEFAULT_CONCURRENCY = 4;
+const TURN_LIMIT_PATTERNS = [
+    /session_turn_limit_exceeded/i,
+    /\bturn[_\s-]?limit\b/i,
+    /\bmodel\s+turns?\b/i,
+    /\bmax(?:imum)?\s+\d*\s*turns?\b/i,
+    /\bexceed(?:ed|s)?\s+(?:the\s+)?(?:\d+\s+)?turns?\b/i,
+    /\btoo\s+many\s+(?:messages|turns)\b/i,
+    /\bmax(?:imum)?\s+\d*\s*messages\b/i,
+    /\bmessage[_\s-]?limit\b/i,
+    /轮(?:数)?上限/,
+    /已回复\s*\d+\s*轮/,
+    /已达(?:到)?\s*\d+\s*轮/,
+    /超过\s*\d*\s*轮/,
+];
+const PING_TOOLS = [{
+        type: 'function',
+        name: 'ping',
+        description: 'ping counter',
+        parameters: {
+            type: 'object',
+            properties: { n: { type: 'integer' } },
+            required: ['n'],
+        },
+    }];
+export function configDir() {
+    if (process.env.MAGPIE_CONFIG_DIR)
+        return process.env.MAGPIE_CONFIG_DIR;
+    return join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'magpie');
+}
+function normalizeGateway(addr) {
+    const trimmed = addr.trim().replace(/\/+$/, '');
+    if (!trimmed)
+        return DEFAULT_GATEWAY;
+    return /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+}
+export function resolveGateway(dir = configDir(), explicit) {
+    if (explicit?.trim())
+        return normalizeGateway(explicit);
+    if (process.env.MAGPIE_CONTINUITY_GATEWAY?.trim())
+        return normalizeGateway(process.env.MAGPIE_CONTINUITY_GATEWAY);
+    if (process.env.MAGPIE_ADDR?.trim())
+        return normalizeGateway(process.env.MAGPIE_ADDR);
+    try {
+        const file = join(dir, 'gateway.json');
+        if (existsSync(file)) {
+            const parsed = JSON.parse(readFileSync(file, 'utf8'));
+            if (typeof parsed.addr === 'string' && parsed.addr.trim())
+                return normalizeGateway(parsed.addr);
+        }
+    }
+    catch {
+        // Fall back to default loopback gateway.
+    }
+    return DEFAULT_GATEWAY;
+}
+export function resolveApiKey(explicit) {
+    const raw = explicit || process.env.MAGPIE_CONTINUITY_API_KEY || process.env.MAGPIE_API_KEY;
+    const trimmed = raw?.trim();
+    return trimmed || undefined;
+}
+function gptRank(model) {
+    const base = model.slice(model.lastIndexOf('/') + 1).toLowerCase();
+    const ver = base.match(/gpt[-_.]?(\d+)(?:\.(\d+))?/);
+    const major = ver?.[1] ? Number(ver[1]) : 0;
+    const minor = ver?.[2] ? Number(ver[2]) : 0;
+    const tier = /astra/.test(base) ? 3 : /sol|pro|codex/.test(base) ? 2 : /mini|nano|spark/.test(base) ? 0 : 1;
+    return [major, minor, tier];
+}
+export function pickBestGPTModel(models) {
+    let best;
+    let bestRank = [-1, -1, -1];
+    for (const model of models) {
+        if (!isGPT(model))
+            continue;
+        const rank = gptRank(model);
+        if (rank[0] > bestRank[0] ||
+            (rank[0] === bestRank[0] && rank[1] > bestRank[1]) ||
+            (rank[0] === bestRank[0] && rank[1] === bestRank[1] && rank[2] > bestRank[2])) {
+            best = model;
+            bestRank = rank;
+        }
+    }
+    return best;
+}
+export function eligibleProviders(dir = configDir()) {
+    const provFile = join(dir, 'providers.json');
+    if (!existsSync(provFile))
+        return [];
+    const list = JSON.parse(readFileSync(provFile, 'utf8')).providers || [];
+    const settingsFile = join(dir, 'settings.json');
+    const routes = existsSync(settingsFile)
+        ? JSON.parse(readFileSync(settingsFile, 'utf8')).modelAPIs
+        : undefined;
+    return list.filter(p => !p.off &&
+        Boolean(p.responses) &&
+        (!p.baseAPI || p.baseAPI === 'responses') &&
+        Array.isArray(p.models) &&
+        p.models.some(m => typeof m === 'string' && isGPT(m) && ['auto', 'responses'].includes(routes?.[`${p.id}/${m}`] || 'auto')));
+}
+export function discoverTargets(dir = configDir()) {
+    const settingsFile = join(dir, 'settings.json');
+    const routes = existsSync(settingsFile)
+        ? JSON.parse(readFileSync(settingsFile, 'utf8')).modelAPIs
+        : undefined;
+    const out = [];
+    for (const p of eligibleProviders(dir)) {
+        const models = (p.models || []).filter(m => typeof m === 'string' && isGPT(m) && ['auto', 'responses'].includes(routes?.[`${p.id}/${m}`] || 'auto'));
+        const model = pickBestGPTModel(models);
+        if (!model)
+            continue;
+        out.push({
+            providerId: p.id,
+            providerName: p.name?.trim() || p.id,
+            model,
+            fullModel: `${p.id}/${model}`,
+            unlisted: Boolean(p.unlisted),
+            nativeCompaction: Boolean(p.nativeCompaction),
+            models,
+        });
+    }
+    return out;
+}
+export async function discoverTargetsFromGateway(gateway, apiKey, fetchImpl = fetch) {
+    const headers = {};
+    if (apiKey)
+        headers.Authorization = `Bearer ${apiKey}`;
+    const res = await fetchImpl(`${normalizeGateway(gateway)}/v1/models`, { headers });
+    if (!res.ok)
+        throw Error(`Failed to fetch /v1/models (HTTP ${res.status}).`);
+    const data = (await res.json());
+    const byProvider = new Map();
+    for (const row of data.data || []) {
+        const id = row?.id;
+        if (typeof id !== 'string')
+            continue;
+        const slash = id.indexOf('/');
+        if (slash <= 0)
+            continue;
+        const providerId = id.slice(0, slash);
+        if (providerId === 'auto' || providerId === 'group')
+            continue;
+        const model = id.slice(slash + 1);
+        if (!isGPT(model))
+            continue;
+        const arr = byProvider.get(providerId) || [];
+        if (!arr.includes(model))
+            arr.push(model);
+        byProvider.set(providerId, arr);
+    }
+    const targets = [];
+    for (const [providerId, models] of byProvider) {
+        const model = pickBestGPTModel(models);
+        if (!model)
+            continue;
+        targets.push({
+            providerId,
+            providerName: providerId,
+            model,
+            fullModel: `${providerId}/${model}`,
+            unlisted: false,
+            nativeCompaction: false,
+            models,
+        });
+    }
+    return targets.sort((a, b) => a.providerId.localeCompare(b.providerId));
+}
+export function isTurnLimitError(status, text) {
+    if (!text)
+        return false;
+    if (status >= 200 && status < 300 && !/error|limit|上限|轮/i.test(text))
+        return false;
+    return TURN_LIMIT_PATTERNS.some(re => re.test(text));
+}
+function sanitizeError(text) {
+    return text
+        .replace(/\b(?:sk|rk|pk)-[A-Za-z0-9_-]{12,}\b/g, '<redacted>')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 280);
+}
+function makeCanary(prefix) {
+    const hex = randomBytes(2).toString('hex').toUpperCase();
+    return `${prefix}-${hex}`;
+}
+export function buildMessageProbe(turns, canary) {
+    const count = Math.max(2, Math.floor(turns));
+    const input = [
+        { role: 'user', content: `Remember this exact codeword: ${canary}. Reply OK.` },
+        { role: 'assistant', content: 'OK' },
+    ];
+    for (let i = 2; i <= count; i++) {
+        input.push({ role: 'user', content: `t${i}` });
+        input.push({ role: 'assistant', content: `a${i}` });
+    }
+    input.push({
+        role: 'user',
+        content: 'What was the exact codeword from the very first user message? Reply with ONLY the codeword.',
+    });
+    return input;
+}
+export function buildToolProbe(turns, canary) {
+    const count = Math.max(1, Math.floor(turns));
+    const input = [
+        { role: 'user', content: `Secret codeword is ${canary}. Follow the ping trace and wait for my question.` },
+    ];
+    for (let i = 1; i <= count; i++) {
+        const call_id = `call_probe_${i}`;
+        input.push({ type: 'function_call', call_id, name: 'ping', arguments: JSON.stringify({ n: i }) });
+        input.push({ type: 'function_call_output', call_id, output: `ok:${i}` });
+    }
+    input.push({
+        role: 'user',
+        content: 'What was the exact secret codeword in the very first user message? Reply with ONLY the codeword.',
+    });
+    return input;
+}
+function extractOutputText(resp) {
+    if (!resp)
+        return '';
+    if (typeof resp.output_text === 'string' && resp.output_text)
+        return resp.output_text;
+    const output = resp.output;
+    if (!Array.isArray(output))
+        return '';
+    let text = '';
+    for (const item of output) {
+        if (!item || typeof item !== 'object')
+            continue;
+        const content = item.content;
+        if (!Array.isArray(content))
+            continue;
+        for (const part of content) {
+            if (part && typeof part === 'object' && typeof part.text === 'string') {
+                text += part.text;
+            }
+        }
+    }
+    return text;
+}
+function extractErrorMessage(obj) {
+    if (!obj || typeof obj !== 'object')
+        return '';
+    const rec = obj;
+    if (rec.error && typeof rec.error === 'object') {
+        const e = rec.error;
+        const parts = [e.code, e.message, e.type].filter(x => typeof x === 'string' && x);
+        if (parts.length)
+            return parts.join(': ');
+    }
+    if (rec.response && typeof rec.response === 'object') {
+        const inner = extractErrorMessage(rec.response);
+        if (inner)
+            return inner;
+    }
+    if (typeof rec.message === 'string')
+        return rec.message;
+    return JSON.stringify(obj);
+}
+async function sendResponses(gateway, model, input, opts) {
+    const sid = `continuity-probe-${randomBytes(8).toString('hex')}`;
+    const body = {
+        model,
+        input,
+        max_output_tokens: 256,
+        stream: true,
+        store: false,
+        reasoning: { effort: 'low' },
+    };
+    if (opts.tools)
+        body.tools = opts.tools;
+    const headers = {
+        'Content-Type': 'application/json',
+        'User-Agent': 'magpie-continuity-probe/1.0',
+        'X-Session-Id': sid,
+        session_id: sid,
+    };
+    if (opts.apiKey)
+        headers.Authorization = `Bearer ${opts.apiKey}`;
+    const ctrl = new AbortController();
+    const onAbort = () => ctrl.abort(opts.signal?.reason);
+    if (opts.signal) {
+        if (opts.signal.aborted)
+            ctrl.abort(opts.signal.reason);
+        else
+            opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const timer = setTimeout(() => ctrl.abort(new Error('Request timed out')), opts.timeoutMs);
+    const started = Date.now();
+    try {
+        const res = await opts.fetchImpl(`${normalizeGateway(gateway)}/v1/responses`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(body),
+            signal: ctrl.signal,
+        });
+        const status = res.status;
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.ok) {
+            const raw = await res.text();
+            let msg = raw;
+            try {
+                msg = extractErrorMessage(JSON.parse(raw)) || raw;
+            }
+            catch {
+                // Keep raw body snippet.
+            }
+            const clean = sanitizeError(msg || `HTTP ${status}`);
+            return { ok: false, status, ms: Date.now() - started, error: clean, turnLimitError: isTurnLimitError(status, clean) };
+        }
+        if (contentType.includes('application/json')) {
+            const json = (await res.json());
+            if (json.error || json.status === 'failed') {
+                const clean = sanitizeError(extractErrorMessage(json));
+                return { ok: false, status, ms: Date.now() - started, error: clean, turnLimitError: isTurnLimitError(status, clean) };
+            }
+            const text = extractOutputText(json).trim();
+            const usage = json.usage;
+            const recalled = opts.canary ? text.toUpperCase().includes(opts.canary.toUpperCase()) : undefined;
+            return {
+                ok: true,
+                status,
+                ms: Date.now() - started,
+                text: text.slice(0, 120),
+                recalled,
+                inputTokens: typeof usage?.input_tokens === 'number' ? usage.input_tokens : undefined,
+            };
+        }
+        if (!res.body) {
+            return { ok: false, status, ms: Date.now() - started, error: 'Empty response body' };
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        let text = '';
+        let completed;
+        let streamErr = '';
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done)
+                break;
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split('\n');
+            buf = lines.pop() || '';
+            for (const line of lines) {
+                if (!line.startsWith('data:'))
+                    continue;
+                const payload = line.slice(5).trim();
+                if (!payload || payload === '[DONE]')
+                    continue;
+                let ev;
+                try {
+                    ev = JSON.parse(payload);
+                }
+                catch {
+                    continue;
+                }
+                const type = ev.type;
+                if (type === 'response.output_text.delta' && typeof ev.delta === 'string') {
+                    text += ev.delta;
+                }
+                else if (type === 'response.completed' || type === 'response.incomplete') {
+                    if (ev.response && typeof ev.response === 'object') {
+                        completed = ev.response;
+                    }
+                }
+                else if (type === 'error' || type === 'response.failed') {
+                    streamErr = extractErrorMessage(ev);
+                }
+            }
+        }
+        if (streamErr) {
+            const clean = sanitizeError(streamErr);
+            return { ok: false, status, ms: Date.now() - started, error: clean, turnLimitError: isTurnLimitError(status, clean) };
+        }
+        if (!text && completed)
+            text = extractOutputText(completed);
+        const trimmed = text.trim();
+        if (!completed && !trimmed) {
+            return { ok: false, status, ms: Date.now() - started, error: 'Stream ended without completion' };
+        }
+        const usage = completed?.usage;
+        const recalled = opts.canary ? trimmed.toUpperCase().includes(opts.canary.toUpperCase()) : undefined;
+        return {
+            ok: true,
+            status,
+            ms: Date.now() - started,
+            text: trimmed.slice(0, 120),
+            recalled,
+            inputTokens: typeof usage?.input_tokens === 'number' ? usage.input_tokens : undefined,
+        };
+    }
+    catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, status: 0, ms: Date.now() - started, error: sanitizeError(msg) };
+    }
+    finally {
+        clearTimeout(timer);
+        opts.signal?.removeEventListener('abort', onAbort);
+    }
+}
+export async function probeTarget(target, options = {}) {
+    const gateway = resolveGateway(undefined, options.gateway);
+    const apiKey = resolveApiKey(options.apiKey);
+    const turns = Number.isInteger(options.turns) && options.turns >= 20 && options.turns <= 500
+        ? options.turns
+        : DEFAULT_TURNS;
+    const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs >= 1000
+        ? options.timeoutMs
+        : DEFAULT_TIMEOUT_MS;
+    const fetchImpl = options.fetchImpl || fetch;
+    const canaryMsg = makeCanary('KILO');
+    const canaryTool = makeCanary('ZULU');
+    const reqBase = { apiKey, timeoutMs, fetchImpl, signal: options.signal };
+    const [live, messages] = await Promise.all([
+        sendResponses(gateway, target.fullModel, [{ role: 'user', content: 'Reply with ONLY: ALIVE' }], reqBase),
+        sendResponses(gateway, target.fullModel, buildMessageProbe(turns, canaryMsg), { ...reqBase, canary: canaryMsg }),
+    ]);
+    const base = {
+        providerId: target.providerId,
+        providerName: target.providerName,
+        fullModel: target.fullModel,
+        turns,
+        live,
+        messages,
+    };
+    // Gateway pre-check may reject 100+ turns with HTTP 400 even while the upstream backend is 503.
+    if (messages.turnLimitError) {
+        return { ...base, verdict: 'capped', recommendFold: true, reason: messages.error || `Rejected at ${turns} message turns` };
+    }
+    if (live.status === 401 || live.status === 403 || messages.status === 401 || messages.status === 403) {
+        return { ...base, verdict: 'auth_error', recommendFold: null, reason: live.error || messages.error || 'Authentication failed' };
+    }
+    if (!live.ok) {
+        return { ...base, verdict: 'unavailable', recommendFold: null, reason: live.error || '1-turn liveness probe failed' };
+    }
+    if (!messages.ok) {
+        if (messages.status === 400 || messages.status === 422) {
+            return { ...base, verdict: 'capped', recommendFold: true, reason: messages.error || `HTTP ${messages.status} at ${turns} message turns` };
+        }
+        return { ...base, verdict: 'unavailable', recommendFold: null, reason: messages.error || `Unexpected failure at ${turns} message turns` };
+    }
+    if (!messages.recalled) {
+        return {
+            ...base,
+            verdict: 'truncated',
+            recommendFold: true,
+            reason: `Returned 200 at ${turns} message turns but failed to recall turn-1 codeword (got: ${messages.text || 'empty'})`,
+        };
+    }
+    const tools = await sendResponses(gateway, target.fullModel, buildToolProbe(turns, canaryTool), {
+        ...reqBase,
+        tools: PING_TOOLS,
+        canary: canaryTool,
+    });
+    if (tools.turnLimitError || (!tools.ok && (tools.status === 400 || tools.status === 422))) {
+        return { ...base, tools, verdict: 'capped', recommendFold: true, reason: tools.error || `Rejected at ${turns} tool calls` };
+    }
+    if (!tools.ok) {
+        return { ...base, tools, verdict: 'unavailable', recommendFold: null, reason: tools.error || `Unexpected failure at ${turns} tool calls` };
+    }
+    if (!tools.recalled) {
+        return {
+            ...base,
+            tools,
+            verdict: 'truncated',
+            recommendFold: true,
+            reason: `Returned 200 at ${turns} tool calls but failed to recall turn-1 codeword (got: ${tools.text || 'empty'})`,
+        };
+    }
+    return {
+        ...base,
+        tools,
+        verdict: 'uncapped',
+        recommendFold: false,
+        reason: `Passed ${turns} message turns and ${turns} tool calls with turn-1 recall intact`,
+    };
+}
+export async function probeProviders(targets, options = {}) {
+    if (!targets.length)
+        return [];
+    const concurrency = Math.max(1, Math.min(options.concurrency ?? DEFAULT_CONCURRENCY, targets.length));
+    const results = new Array(targets.length);
+    let next = 0;
+    const worker = async () => {
+        while (next < targets.length) {
+            const index = next++;
+            const target = targets[index];
+            if (!target)
+                continue;
+            results[index] = await probeTarget(target, options);
+        }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    return results;
+}
+export function mergeFoldProviders(existing, results) {
+    const next = new Set(Array.isArray(existing) ? existing.filter(x => typeof x === 'string' && x) : []);
+    for (const r of results) {
+        if (r.recommendFold === true)
+            next.add(r.providerId);
+        else if (r.recommendFold === false)
+            next.delete(r.providerId);
+    }
+    return [...next].sort();
+}
