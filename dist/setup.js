@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { configDir, discoverTargets, discoverTargetsFromGateway, eligibleProviders, mergeFoldProviders, probeProviders, resolveApiKey, resolveGateway, } from './probe.js';
+import { configDir, discoverAllTargets, eligibleProviders, mergeFoldProviders, probeProviders, resolveApiKey, resolveGateway, } from './probe.js';
 const mac = '/Applications/magpie.app/Contents/MacOS/magpie';
 function magpieBin() {
     return process.env.MAGPIE_BIN || (existsSync(mac) ? mac : 'magpie');
@@ -97,10 +97,7 @@ async function runProbe(dir, flags) {
         if (flags.apply)
             throw err;
     }
-    let targets = discoverTargets(dir);
-    if (!targets.length) {
-        targets = await discoverTargetsFromGateway(gateway, apiKey);
-    }
+    let targets = await discoverAllTargets(dir, gateway, apiKey);
     if (flags.providers?.length) {
         const wanted = new Set(flags.providers);
         targets = targets.filter(t => wanted.has(t.providerId));

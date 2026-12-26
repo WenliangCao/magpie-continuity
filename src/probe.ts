@@ -125,31 +125,48 @@ export function resolveApiKey(explicit?: string): string | undefined {
   return trimmed || undefined
 }
 
-function gptRank(model: string): [number, number, number] {
+function gptRank(model: string): [number, number, number, number, number, number, number, number] {
   const base = model.slice(model.lastIndexOf('/') + 1).toLowerCase()
-  const ver = base.match(/gpt[-_.]?(\d+)(?:\.(\d+))?/)
+  const ver = base.match(/gpt[-_.]?(\d+)(?:\.(\d+))?(?:\.(\d+))?/)
   const major = ver?.[1] ? Number(ver[1]) : 0
   const minor = ver?.[2] ? Number(ver[2]) : 0
-  const tier = /astra/.test(base) ? 3 : /sol|pro|codex/.test(base) ? 2 : /mini|nano|spark/.test(base) ? 0 : 1
-  return [major, minor, tier]
+  const patch = ver?.[3] ? Number(ver[3]) : 0
+  const has = (re: RegExp) => re.test(base)
+  const omniGen = has(/gpt[-_.]?4o(?:$|[-_.])/) ? 1 : 0
+  const fullDate = base.match(/(20\d{2})[-_]?(\d{2})[-_]?(\d{2})/)
+  const date = fullDate ? Number(`${fullDate[1]}${fullDate[2]}${fullDate[3]}`) : 0
+  const unpinned = date === 0 ? 1 : 0
+  const isMini = has(/(?:^|[-_.])(?:mini|spark|lite|flash|fast|instant|luna|small)(?:$|[-_.])/)
+  const isCodex = has(/(?:^|[-_.])(?:sol|codex)(?:$|[-_.])/)
+  const tier =
+    has(/(?:^|[-_.])(?:nano|micro)(?:$|[-_.])/) ? 0 :
+    isMini ? (isCodex ? 2 : 1) :
+    has(/(?:^|[-_.])(?:astra|ultra|max)(?:$|[-_.])/) ? 7 :
+    has(/(?:^|[-_.])(?:terra|pro)(?:$|[-_.])/) ? 6 :
+    isCodex ? 5 :
+    has(/(?:^|[-_.])(?:omni|turbo)(?:$|[-_.])/) || omniGen ? 4 :
+    3
+  const canonical = /(?:cc-format|reversed|preview|alpha|beta|test|legacy|compat)/.test(base) ? 0 : 1
+  return [major, minor, omniGen, patch, tier, canonical, unpinned, date]
+}
+
+function compareRankDesc(a: string, b: string): number {
+  const ra = gptRank(a)
+  const rb = gptRank(b)
+  for (let i = 0; i < ra.length; i++) {
+    const diff = (rb[i] ?? 0) - (ra[i] ?? 0)
+    if (diff !== 0) return diff
+  }
+  return a.length - b.length || a.localeCompare(b)
+}
+
+export function sortGPTModelsDesc(models: string[]): string[] {
+  const unique = [...new Set(models.filter(m => typeof m === 'string' && isGPT(m)))]
+  return unique.sort(compareRankDesc)
 }
 
 export function pickBestGPTModel(models: string[]): string | undefined {
-  let best: string | undefined
-  let bestRank: [number, number, number] = [-1, -1, -1]
-  for (const model of models) {
-    if (!isGPT(model)) continue
-    const rank = gptRank(model)
-    if (
-      rank[0] > bestRank[0] ||
-      (rank[0] === bestRank[0] && rank[1] > bestRank[1]) ||
-      (rank[0] === bestRank[0] && rank[1] === bestRank[1] && rank[2] > bestRank[2])
-    ) {
-      best = model
-      bestRank = rank
-    }
-  }
-  return best
+  return sortGPTModelsDesc(models)[0]
 }
 
 export function eligibleProviders(dir = configDir()): ProviderEntry[] {
@@ -163,9 +180,13 @@ export function eligibleProviders(dir = configDir()): ProviderEntry[] {
   return list.filter(p =>
     !p.off &&
     Boolean(p.responses) &&
-    (!p.baseAPI || p.baseAPI === 'responses') &&
     Array.isArray(p.models) &&
-    p.models.some(m => typeof m === 'string' && isGPT(m) && ['auto', 'responses'].includes(routes?.[`${p.id}/${m}`] || 'auto'))
+    p.models.some(m => {
+      if (typeof m !== 'string' || !isGPT(m)) return false
+      const route = routes?.[`${p.id}/${m}`] || 'auto'
+      if (route === 'responses') return true
+      return route === 'auto' && (!p.baseAPI || p.baseAPI === 'responses')
+    })
   )
 }
 
@@ -176,10 +197,14 @@ export function discoverTargets(dir = configDir()): ProbeTarget[] {
     : undefined
   const out: ProbeTarget[] = []
   for (const p of eligibleProviders(dir)) {
-    const models = (p.models || []).filter(
-      m => typeof m === 'string' && isGPT(m) && ['auto', 'responses'].includes(routes?.[`${p.id}/${m}`] || 'auto')
-    )
-    const model = pickBestGPTModel(models)
+    const rawModels = (p.models || []).filter(m => {
+      if (typeof m !== 'string' || !isGPT(m)) return false
+      const route = routes?.[`${p.id}/${m}`] || 'auto'
+      if (route === 'responses') return true
+      return route === 'auto' && (!p.baseAPI || p.baseAPI === 'responses')
+    })
+    const models = sortGPTModelsDesc(rawModels)
+    const model = models[0]
     if (!model) continue
     out.push({
       providerId: p.id,
@@ -219,8 +244,9 @@ export async function discoverTargetsFromGateway(
     byProvider.set(providerId, arr)
   }
   const targets: ProbeTarget[] = []
-  for (const [providerId, models] of byProvider) {
-    const model = pickBestGPTModel(models)
+  for (const [providerId, rawModels] of byProvider) {
+    const models = sortGPTModelsDesc(rawModels)
+    const model = models[0]
     if (!model) continue
     targets.push({
       providerId,
@@ -233,6 +259,94 @@ export async function discoverTargetsFromGateway(
     })
   }
   return targets.sort((a, b) => a.providerId.localeCompare(b.providerId))
+}
+
+export async function discoverAllTargets(
+  dir = configDir(),
+  gateway?: string,
+  apiKey?: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<ProbeTarget[]> {
+  const local = discoverTargets(dir)
+  const byId = new Map<string, ProbeTarget>()
+  for (const t of local) byId.set(t.providerId, {...t, models: [...t.models]})
+
+  const provMap = new Map<string, ProviderEntry>()
+  const provFile = join(dir, 'providers.json')
+  if (existsSync(provFile)) {
+    try {
+      const list = (JSON.parse(readFileSync(provFile, 'utf8')) as {providers?: ProviderEntry[]}).providers || []
+      for (const p of list) {
+        if (typeof p.id === 'string' && p.id) provMap.set(p.id, p)
+      }
+    } catch {
+      // ignore malformed providers.json
+    }
+  }
+  let routes: Record<string, string> | undefined
+  const settingsFile = join(dir, 'settings.json')
+  if (existsSync(settingsFile)) {
+    try {
+      routes = (JSON.parse(readFileSync(settingsFile, 'utf8')) as {modelAPIs?: Record<string, string>}).modelAPIs
+    } catch {
+      // ignore malformed settings.json
+    }
+  }
+
+  const allowRoute = (providerId: string, model: string, prov?: ProviderEntry): boolean => {
+    const route = routes?.[`${providerId}/${model}`] || 'auto'
+    if (route === 'responses') return true
+    if (route !== 'auto') return false
+    return !prov?.baseAPI || prov.baseAPI === 'responses'
+  }
+
+  const gw = resolveGateway(dir, gateway)
+  try {
+    const live = await discoverTargetsFromGateway(gw, apiKey, fetchImpl)
+    for (const item of live) {
+      const prov = provMap.get(item.providerId)
+      if (prov?.off) continue
+      const filtered = item.models.filter(m => allowRoute(item.providerId, m, prov))
+      if (!filtered.length) continue
+      const existing = byId.get(item.providerId)
+      if (existing) {
+        const merged = sortGPTModelsDesc([...existing.models, ...filtered])
+        if (merged[0]) {
+          existing.models = merged
+          existing.model = merged[0]
+          existing.fullModel = `${existing.providerId}/${merged[0]}`
+        }
+      } else {
+        const models = sortGPTModelsDesc(filtered)
+        const model = models[0]
+        if (!model) continue
+        byId.set(item.providerId, {
+          providerId: item.providerId,
+          providerName: prov?.name?.trim() || item.providerName,
+          model,
+          fullModel: `${item.providerId}/${model}`,
+          unlisted: Boolean(prov?.unlisted),
+          nativeCompaction: Boolean(prov?.nativeCompaction),
+          models,
+        })
+      }
+    }
+  } catch {
+    // Gateway may be unreachable in offline unit tests; local targets still apply.
+  }
+
+  return [...byId.values()]
+}
+
+export function listAllKnownProviderIds(dir = configDir()): string[] {
+  const provFile = join(dir, 'providers.json')
+  if (!existsSync(provFile)) return []
+  try {
+    const list = (JSON.parse(readFileSync(provFile, 'utf8')) as {providers?: ProviderEntry[]}).providers || []
+    return list.filter(p => !p.off && typeof p.id === 'string' && p.id).map(p => p.id).sort()
+  } catch {
+    return []
+  }
 }
 
 export function isTurnLimitError(status: number, text: string): boolean {

@@ -5,8 +5,7 @@ import {join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {
   configDir,
-  discoverTargets,
-  discoverTargetsFromGateway,
+  discoverAllTargets,
   eligibleProviders,
   mergeFoldProviders,
   probeProviders,
@@ -128,10 +127,7 @@ async function runProbe(dir: string, flags: CliFlags): Promise<void> {
     if (flags.apply) throw err
   }
 
-  let targets: ProbeTarget[] = discoverTargets(dir)
-  if (!targets.length) {
-    targets = await discoverTargetsFromGateway(gateway, apiKey)
-  }
+  let targets: ProbeTarget[] = await discoverAllTargets(dir, gateway, apiKey)
   if (flags.providers?.length) {
     const wanted = new Set(flags.providers)
     targets = targets.filter(t => wanted.has(t.providerId))

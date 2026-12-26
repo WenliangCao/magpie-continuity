@@ -23,6 +23,7 @@
   },
   "magpie": {
     "name": "长聊续航 · Continuity",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjM2I4MmY2IiBzdHJva2Utd2lkdGg9IjEuOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNMTguMTc4IDhjNS4wOTYgMCA1LjA5NiA4IDAgOC01LjA5NSAwLTcuMTMzLTgtMTIuNzM5LTgtNC41ODUgMC00LjU4NSA4IDAgOCA1LjYwNiAwIDcuNjQ0LTggMTIuNzQtOHoiLz48L3N2Zz4=",
     "middleware": "./dist/middleware.js",
     "summary": {
       "zh": "检测上游 100 轮限制并仅对受限渠道折叠旧轮次，支持跨 GPT 供应商续聊与空白进度过滤。",

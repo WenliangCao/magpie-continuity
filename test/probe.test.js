@@ -4,17 +4,20 @@ import {mkdtempSync, mkdirSync, writeFileSync, rmSync} from 'node:fs'
 import {createServer} from 'node:http'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {Script} from 'node:vm'
 import {execFile} from 'node:child_process'
 import {promisify} from 'node:util'
 const execFileAsync = promisify(execFile)
 import {
   buildMessageProbe,
   buildToolProbe,
+  discoverAllTargets,
   discoverTargets,
   isTurnLimitError,
   mergeFoldProviders,
   pickBestGPTModel,
   probeTarget,
+  sortGPTModelsDesc,
 } from '../dist/probe.js'
 import {startService} from '../dist/service.js'
 
@@ -27,8 +30,12 @@ function sseResponse(text, inputTokens = 1500) {
   return new Response(events, {status: 200, headers: {'content-type': 'text/event-stream'}})
 }
 
-function jsonError(status, payload) {
+function jsonResponse(payload, status = 200) {
   return new Response(JSON.stringify(payload), {status, headers: {'content-type': 'application/json'}})
+}
+
+function jsonError(status, payload) {
+  return jsonResponse(payload, status)
 }
 
 function extractCanary(input) {
@@ -37,10 +44,116 @@ function extractCanary(input) {
   return m ? m[0] : ''
 }
 
-test('pickBestGPTModel prefers highest GPT version and Astra tier', () => {
-  assert.equal(pickBestGPTModel(['claude-opus', 'gpt-5.4', 'gpt-6.2-sol', 'gpt-6.3-astra']), 'gpt-6.3-astra')
-  assert.equal(pickBestGPTModel(['gpt-6.1-sol', 'gpt-6-astra']), 'gpt-6.1-sol')
+test('sortGPTModelsDesc and pickBestGPTModel pick each provider newest GPT model accurately', () => {
+  assert.deepEqual(
+    sortGPTModelsDesc([
+      'claude-opus',
+      'gpt-4',
+      'gpt-4o-mini',
+      'gpt-4o',
+      'gpt-4.1',
+      'gpt-5.4-nano',
+      'gpt-5.4-mini',
+      'gpt-5.4-codex-mini',
+      'gpt-5.4',
+      'gpt-5.4-codex',
+      'gpt-5.4-pro',
+      'gpt-6-luna',
+      'gpt-6-sol',
+      'gpt-6-astra',
+      'gpt-6.1-sol',
+      'gpt-6.1-terra',
+      'gpt-6.2-sol',
+      'gpt-6.3-astra',
+    ]),
+    [
+      'gpt-6.3-astra',
+      'gpt-6.2-sol',
+      'gpt-6.1-terra',
+      'gpt-6.1-sol',
+      'gpt-6-astra',
+      'gpt-6-sol',
+      'gpt-6-luna',
+      'gpt-5.4-pro',
+      'gpt-5.4-codex',
+      'gpt-5.4',
+      'gpt-5.4-codex-mini',
+      'gpt-5.4-mini',
+      'gpt-5.4-nano',
+      'gpt-4.1',
+      'gpt-4o',
+      'gpt-4o-mini',
+      'gpt-4',
+    ]
+  )
+
+  // Providers without 6.3-astra still auto-select their own newest GPT model
+  assert.equal(pickBestGPTModel(['claude-opus', 'gpt-5.4-mini', 'gpt-5.4', 'gpt-6.1-sol']), 'gpt-6.1-sol')
+  assert.equal(pickBestGPTModel(['gpt-5.3-codex-spark', 'gpt-5.3-codex']), 'gpt-5.3-codex')
   assert.equal(pickBestGPTModel(['claude-opus', 'gemini-4-neon']), undefined)
+
+  // Prefer canonical unpinned alias over dated snapshots and wrapper/preview variants
+  assert.deepEqual(
+    sortGPTModelsDesc([
+      'gpt-6.3-astra-cc-format',
+      'gpt-6.3-astra-2026-05-01',
+      'gpt-6.3-astra-2026-06-01',
+      'gpt-6.3-astra-preview',
+      'gpt-6.3-astra',
+    ]),
+    [
+      'gpt-6.3-astra',
+      'gpt-6.3-astra-2026-06-01',
+      'gpt-6.3-astra-2026-05-01',
+      'gpt-6.3-astra-preview',
+      'gpt-6.3-astra-cc-format',
+    ]
+  )
+})
+
+test('discoverAllTargets merges providers.json with /v1/models and respects off/routes', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'continuity-disc-'))
+  t.after(() => rmSync(root, {recursive: true, force: true}))
+  const dir = join(root, 'magpie')
+  mkdirSync(dir)
+
+  writeFileSync(join(dir, 'providers.json'), JSON.stringify({
+    providers: [
+      {id: 'older', name: 'OlderRelay', responses: 'http://up/v1', models: ['gpt-6.1-sol', 'gpt-5.4']},
+      {id: 'disabled', off: true, responses: 'http://up/v1', models: ['gpt-6.3-astra']},
+      {id: 'chatonly', baseAPI: 'chat', models: ['gpt-6.3-astra']},
+      {id: 'mixed', baseAPI: 'chat', responses: 'http://up/v1', models: ['gpt-6.2-sol', 'gpt-5.4']},
+      {id: 'codex', off: false, models: []},
+    ],
+  }))
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+    modelAPIs: {'mixed/gpt-6.2-sol': 'responses'},
+  }))
+
+  const targets = await discoverAllTargets(dir, 'http://127.0.0.1:9', undefined, async url => {
+    assert.ok(String(url).endsWith('/v1/models'))
+    return jsonResponse({
+      data: [
+        {id: 'auto/gpt-6.3-astra'},
+        {id: 'group/gpt-6.3-astra'},
+        {id: 'disabled/gpt-6.3-astra'},
+        {id: 'chatonly/gpt-6.3-astra'},
+        {id: 'older/gpt-6.2-sol'},
+        {id: 'codex/gpt-6.1-sol'},
+        {id: 'codex/gpt-6.1-terra'},
+        {id: 'codex/gpt-6-luna'},
+      ],
+    })
+  })
+
+  const byId = new Map(targets.map(x => [x.providerId, x]))
+  assert.deepEqual([...byId.keys()].sort(), ['codex', 'mixed', 'older'])
+  assert.equal(byId.get('older')?.model, 'gpt-6.2-sol')
+  assert.deepEqual(byId.get('older')?.models, ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-5.4'])
+  assert.equal(byId.get('mixed')?.model, 'gpt-6.2-sol')
+  assert.deepEqual(byId.get('mixed')?.models, ['gpt-6.2-sol'])
+  assert.equal(byId.get('codex')?.model, 'gpt-6.1-terra')
+  assert.deepEqual(byId.get('codex')?.models, ['gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-luna'])
 })
 
 test('isTurnLimitError matches English and Chinese turn-limit errors only', () => {
@@ -157,30 +270,39 @@ test('probeTarget classifies uncapped, capped (msg/tool/precheck), truncated, au
   assert.deepEqual(merged, ['down', 'legacy', 'silent', 'xingchi'])
 })
 
-test('probe service enforces CSRF/Host/Origin, serves UI, probes targets, and applies options', async t => {
+test('probe service enforces CSRF/Host/Origin, auto-picks newest GPT models, supports overrides and full visual options save', async t => {
   const root = mkdtempSync(join(tmpdir(), 'continuity-svc-'))
   t.after(() => rmSync(root, {recursive: true, force: true}))
   const dir = join(root, 'magpie')
   mkdirSync(dir)
   writeFileSync(join(dir, 'providers.json'), JSON.stringify({
     providers: [
-      {id: 'capped', name: 'CappedRelay', responses: 'http://example/v1', models: ['gpt-6.3-astra']},
-      {id: 'clean', name: 'CleanRelay', responses: 'http://example/v1', models: ['gpt-6.3-astra']},
+      {id: 'capped', name: 'CappedRelay', responses: 'http://example/v1', models: ['gpt-6.2-sol', 'gpt-6.3-astra']},
+      {id: 'clean', name: 'CleanRelay', responses: 'http://example/v1', models: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.1-sol']},
+      {id: 'claudeonly', name: 'ClaudeOnly', baseAPI: 'anthropic', models: ['claude-fable-5-2']},
     ],
   }))
   writeFileSync(join(dir, 'plugins.json'), JSON.stringify({
-    plugins: [{spec: 'github:WenliangCao/magpie-continuity', options: {maxTurns: 85, keepTurns: 30}}],
+    plugins: [{
+      spec: 'github:WenliangCao/magpie-continuity',
+      options: {maxTurns: 85, keepTurns: 30, configuredProviders: ['capped']},
+    }],
   }))
 
   let applied = null
+  const probedModels = []
   const svc = await startService({
     port: 0,
     dir,
     gateway: 'http://127.0.0.1:9',
     applyOptions: next => { applied = next },
-    fetchImpl: async (_url, init) => {
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/v1/models')) return jsonResponse({data: []})
       const body = JSON.parse(String(init.body))
-      if (body.input.length === 1) return sseResponse('ALIVE', 12)
+      if (body.input.length === 1) {
+        probedModels.push(body.model)
+        return sseResponse('ALIVE', 12)
+      }
       if (body.model.startsWith('capped/')) {
         return jsonError(400, {error: {code: 'session_turn_limit_exceeded', message: '100 model turns limit'}})
       }
@@ -196,11 +318,19 @@ test('probe service enforces CSRF/Host/Origin, serves UI, probes targets, and ap
   assert.equal(health.status, 200)
   assert.equal((await health.json()).app, 'magpie-continuity')
 
-  // HTML page embeds CSRF token
+  // HTML page embeds CSRF token, visual settings controls, and syntactically valid inline JS
   const page = await fetch(`${base}/?lang=zh`)
   assert.equal(page.status, 200)
   const html = await page.text()
   assert.ok(html.includes(svc.token))
+  assert.ok(html.includes('opt-max-turns'))
+  assert.ok(html.includes('opt-keep-turns'))
+  assert.ok(html.includes('opt-fold-history'))
+  assert.ok(html.includes('opt-filter-blanks'))
+  assert.ok(html.includes('opt-port'))
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/)
+  assert.ok(scriptMatch && scriptMatch[1])
+  new Script(scriptMatch[1])
 
   // Missing CSRF token is rejected
   const denied = await fetch(`${base}/api/state`)
@@ -211,38 +341,81 @@ test('probe service enforces CSRF/Host/Origin, serves UI, probes targets, and ap
   assert.equal(preflight.status, 204)
   assert.equal(preflight.headers.get('access-control-allow-origin'), 'null')
 
-  // Authenticated state read
+  // Authenticated state read returns newest GPT model per provider & knownProviders
   const stateRes = await fetch(`${base}/api/state`, {headers: {'x-continuity-token': svc.token, Origin: 'null'}})
   assert.equal(stateRes.status, 200)
   const stateData = await stateRes.json()
-  assert.deepEqual(stateData.targets.map(x => x.providerId), ['capped', 'clean'])
+  assert.deepEqual(stateData.targets.map(x => [x.providerId, x.model]), [
+    ['capped', 'gpt-6.3-astra'],
+    ['clean', 'gpt-6.1-terra'],
+  ])
+  assert.deepEqual(stateData.knownProviders, ['capped', 'claudeonly', 'clean'])
 
-  // Authenticated probe
+  // Authenticated probe with per-provider model override
   const probeRes = await fetch(`${base}/api/probe`, {
     method: 'POST',
     headers: {'content-type': 'application/json', 'x-continuity-token': svc.token, Origin: 'null'},
-    body: JSON.stringify({turns: 105}),
+    body: JSON.stringify({turns: 105, models: {capped: 'gpt-6.2-sol'}}),
   })
   assert.equal(probeRes.status, 200)
   const probeData = await probeRes.json()
   assert.deepEqual(probeData.recommendedFoldProviders, ['capped'])
+  assert.ok(probedModels.includes('capped/gpt-6.2-sol'))
+  assert.ok(probedModels.includes('clean/gpt-6.1-terra'))
 
-  // Authenticated apply + reset
-  const applyRes = await fetch(`${base}/api/apply`, {
+  // Full visual options save preserves configuredProviders & normalizes arrays
+  const fullSaveRes = await fetch(`${base}/api/apply`, {
     method: 'POST',
     headers: {'content-type': 'application/json', 'x-continuity-token': svc.token},
-    body: JSON.stringify({foldProviders: ['capped']}),
+    body: JSON.stringify({
+      options: {
+        foldHistory: true,
+        filterBlanks: false,
+        logCounts: true,
+        maxTurns: 90,
+        keepTurns: 25,
+        foldProviders: ['capped', 'capped', ' '],
+        textProviders: ['clean', 'capped'],
+        port: 3490,
+      },
+    }),
   })
-  assert.equal(applyRes.status, 200)
-  assert.deepEqual(applied, {maxTurns: 85, keepTurns: 30, foldProviders: ['capped']})
+  assert.equal(fullSaveRes.status, 200)
+  assert.deepEqual(applied, {
+    maxTurns: 90,
+    keepTurns: 25,
+    configuredProviders: ['capped'],
+    foldHistory: true,
+    filterBlanks: false,
+    logCounts: true,
+    foldProviders: ['capped'],
+    textProviders: ['capped', 'clean'],
+    port: 3490,
+  })
 
+  // Validation rejects invalid keepTurns >= maxTurns and bad port
+  const badKeep = await fetch(`${base}/api/apply`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json', 'x-continuity-token': svc.token},
+    body: JSON.stringify({options: {maxTurns: 40, keepTurns: 40}}),
+  })
+  assert.equal(badKeep.status, 400)
+
+  const badPort = await fetch(`${base}/api/apply`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json', 'x-continuity-token': svc.token},
+    body: JSON.stringify({options: {port: 80}}),
+  })
+  assert.equal(badPort.status, 400)
+
+  // Backwards-compatible reset of foldProviders to null restores fold-all
   const resetRes = await fetch(`${base}/api/apply`, {
     method: 'POST',
     headers: {'content-type': 'application/json', 'x-continuity-token': svc.token},
     body: JSON.stringify({foldProviders: null}),
   })
   assert.equal(resetRes.status, 200)
-  assert.deepEqual(applied, {maxTurns: 85, keepTurns: 30})
+  assert.deepEqual(applied, {maxTurns: 85, keepTurns: 30, configuredProviders: ['capped']})
 })
 
 test('CLI setup.js probe works end-to-end against a mock gateway without modifying config', async t => {
@@ -253,6 +426,11 @@ test('CLI setup.js probe works end-to-end against a mock gateway without modifyi
 
   // Mock Magpie gateway
   const gw = createServer(async (req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, {'content-type': 'application/json'})
+      res.end(JSON.stringify({data: []}))
+      return
+    }
     const chunks = []
     for await (const c of req) chunks.push(c)
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
@@ -276,7 +454,7 @@ test('CLI setup.js probe works end-to-end against a mock gateway without modifyi
   writeFileSync(join(dir, 'gateway.json'), JSON.stringify({addr: `127.0.0.1:${port}`}))
   writeFileSync(join(dir, 'providers.json'), JSON.stringify({
     providers: [
-      {id: 'capped', responses: 'http://up/v1', models: ['gpt-6.3-astra']},
+      {id: 'capped', responses: 'http://up/v1', models: ['gpt-6.1-sol', 'gpt-6.2-sol']},
       {id: 'open', responses: 'http://up/v1', models: ['gpt-6.3-astra']},
     ],
   }))
@@ -291,6 +469,7 @@ test('CLI setup.js probe works end-to-end against a mock gateway without modifyi
   })
   const parsed = JSON.parse(out)
   assert.deepEqual(parsed.recommendedFoldProviders, ['capped'])
+  assert.equal(parsed.results.find(r => r.providerId === 'capped').fullModel, 'capped/gpt-6.2-sol')
   assert.equal(parsed.results.find(r => r.providerId === 'capped').verdict, 'capped')
   assert.equal(parsed.results.find(r => r.providerId === 'open').verdict, 'uncapped')
 })
