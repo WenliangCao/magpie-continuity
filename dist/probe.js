@@ -6,6 +6,7 @@ import { isGPT } from './model.js';
 const DEFAULT_GATEWAY = 'http://127.0.0.1:3425';
 const DEFAULT_TURNS = 105;
 const DEFAULT_TIMEOUT_MS = 45000;
+const DEFAULT_COMPACT_TIMEOUT_MS = 22000;
 const DEFAULT_CONCURRENCY = 4;
 const TURN_LIMIT_PATTERNS = [
     /session_turn_limit_exceeded/i,
@@ -344,6 +345,16 @@ export function buildToolProbe(turns, canary) {
     });
     return input;
 }
+export function buildCompactProbe(canary) {
+    return [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: `Remember this exact vault token: ${canary}. Reply OK.` }] },
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Step 2: summarize that we are preparing a handoff. Reply STEP2.' }] },
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'STEP2' }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Step 3: confirm ready for compaction. Reply READY.' }] },
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'READY' }] },
+    ];
+}
 function extractOutputText(resp) {
     if (!resp)
         return '';
@@ -387,7 +398,7 @@ function extractErrorMessage(obj) {
     return JSON.stringify(obj);
 }
 async function sendResponses(gateway, model, input, opts) {
-    const sid = `continuity-probe-${randomBytes(8).toString('hex')}`;
+    const sid = opts.sessionId || `continuity-probe-${randomBytes(8).toString('hex')}`;
     const body = {
         model,
         input,
@@ -396,6 +407,8 @@ async function sendResponses(gateway, model, input, opts) {
         store: false,
         reasoning: { effort: 'low' },
     };
+    if (opts.instructions)
+        body.instructions = opts.instructions;
     if (opts.tools)
         body.tools = opts.tools;
     const headers = {
@@ -528,6 +541,190 @@ async function sendResponses(gateway, model, input, opts) {
         opts.signal?.removeEventListener('abort', onAbort);
     }
 }
+export async function probeNativeCompaction(target, options = {}) {
+    const gateway = resolveGateway(undefined, options.gateway);
+    const apiKey = resolveApiKey(options.apiKey);
+    const timeoutMs = Number.isInteger(options.compactTimeoutMs) && options.compactTimeoutMs >= 1000
+        ? options.compactTimeoutMs
+        : Math.min(Number.isInteger(options.timeoutMs) && options.timeoutMs >= 1000
+            ? options.timeoutMs
+            : DEFAULT_TIMEOUT_MS, DEFAULT_COMPACT_TIMEOUT_MS);
+    const fetchImpl = options.fetchImpl || fetch;
+    const canary = makeCanary('CMP');
+    const sid = `continuity-compact-${randomBytes(8).toString('hex')}`;
+    const instructions = 'You are a helpful coding assistant.';
+    const headers = {
+        'Content-Type': 'application/json',
+        'User-Agent': 'magpie-continuity-probe/1.0',
+        'X-Session-Id': sid,
+        session_id: sid,
+    };
+    if (apiKey)
+        headers.Authorization = `Bearer ${apiKey}`;
+    const ctrl = new AbortController();
+    const onAbort = () => ctrl.abort(options.signal?.reason);
+    if (options.signal) {
+        if (options.signal.aborted)
+            ctrl.abort(options.signal.reason);
+        else
+            options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const timer = setTimeout(() => ctrl.abort(new Error('Compact probe timed out')), timeoutMs);
+    const started = Date.now();
+    let compactStatus = 0;
+    let compactMs = 0;
+    let compactionItems = [];
+    try {
+        const res = await fetchImpl(`${normalizeGateway(gateway)}/v1/responses/compact`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+                model: target.fullModel,
+                instructions,
+                input: buildCompactProbe(canary),
+            }),
+            signal: ctrl.signal,
+        });
+        compactStatus = res.status;
+        const raw = await res.text();
+        compactMs = Date.now() - started;
+        if (!res.ok) {
+            let msg = raw;
+            try {
+                msg = extractErrorMessage(JSON.parse(raw)) || raw;
+            }
+            catch {
+                // Keep raw body snippet.
+            }
+            const clean = sanitizeError(msg || `HTTP ${compactStatus}`);
+            const transient = compactStatus === 401 || compactStatus === 408 || compactStatus === 429 || compactStatus === 503 || compactStatus === 504;
+            return {
+                verdict: transient ? 'unknown' : 'unsupported',
+                supported: false,
+                status: compactStatus,
+                ms: compactMs,
+                reason: clean,
+            };
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(raw);
+        }
+        catch {
+            return {
+                verdict: 'unsupported',
+                supported: false,
+                status: compactStatus,
+                ms: compactMs,
+                reason: 'HTTP 200 but response was not valid JSON',
+            };
+        }
+        if (parsed.error) {
+            return {
+                verdict: 'unsupported',
+                supported: false,
+                status: compactStatus,
+                ms: compactMs,
+                reason: sanitizeError(extractErrorMessage(parsed)),
+            };
+        }
+        const output = Array.isArray(parsed.output) ? parsed.output : [];
+        compactionItems = output.filter((item) => Boolean(item) &&
+            typeof item === 'object' &&
+            item.type === 'compaction' &&
+            typeof item.encrypted_content === 'string' &&
+            (item.encrypted_content).trim().length > 0);
+        if (!compactionItems.length) {
+            return {
+                verdict: 'unsupported',
+                supported: false,
+                status: compactStatus,
+                ms: compactMs,
+                reason: 'HTTP 200 but output contained no compaction item with encrypted_content',
+            };
+        }
+        const isMagpieSummary = compactionItems.every(it => String(it.encrypted_content || '').trim().startsWith('magpie1:'));
+        if (isMagpieSummary) {
+            return {
+                verdict: 'magpie_summary',
+                supported: false,
+                status: compactStatus,
+                ms: compactMs,
+                reason: 'Returned Magpie text summary (magpie1:), not cloud native sealed compaction',
+            };
+        }
+    }
+    catch (err) {
+        compactMs = Date.now() - started;
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+            verdict: 'unknown',
+            supported: false,
+            status: compactStatus,
+            ms: compactMs,
+            reason: sanitizeError(msg),
+        };
+    }
+    finally {
+        clearTimeout(timer);
+        options.signal?.removeEventListener('abort', onAbort);
+    }
+    // Closed-loop verification: replay ONLY the sealed compaction item(s) without any plaintext
+    // turn-1 history so recalling the canary proves the upstream genuinely decrypted encrypted_content.
+    const replayInput = [
+        ...compactionItems,
+        {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'What was the exact vault token from the compacted conversation? Reply with ONLY the token.' }],
+        },
+    ];
+    const replay = await sendResponses(gateway, target.fullModel, replayInput, {
+        apiKey,
+        timeoutMs: Number.isInteger(options.timeoutMs) && options.timeoutMs >= 1000
+            ? options.timeoutMs
+            : DEFAULT_TIMEOUT_MS,
+        fetchImpl,
+        signal: options.signal,
+        canary,
+        sessionId: sid,
+        instructions,
+    });
+    if (!replay.ok) {
+        return {
+            verdict: 'replay_failed',
+            supported: false,
+            status: compactStatus,
+            ms: compactMs,
+            replayStatus: replay.status,
+            replayMs: replay.ms,
+            recalled: false,
+            reason: `Compaction returned sealed item, but replay failed: ${replay.error || `HTTP ${replay.status}`}`,
+        };
+    }
+    if (!replay.recalled) {
+        return {
+            verdict: 'replay_failed',
+            supported: false,
+            status: compactStatus,
+            ms: compactMs,
+            replayStatus: replay.status,
+            replayMs: replay.ms,
+            recalled: false,
+            reason: `Compaction returned sealed item, but replay failed to recall vault token (got: ${replay.text || 'empty'})`,
+        };
+    }
+    return {
+        verdict: 'supported',
+        supported: true,
+        status: compactStatus,
+        ms: compactMs,
+        replayStatus: replay.status,
+        replayMs: replay.ms,
+        recalled: true,
+        reason: `Verified /v1/responses/compact (${compactMs}ms) + sealed replay recall (${replay.ms}ms)`,
+    };
+}
 export async function probeTarget(target, options = {}) {
     const gateway = resolveGateway(undefined, options.gateway);
     const apiKey = resolveApiKey(options.apiKey);
@@ -538,6 +735,7 @@ export async function probeTarget(target, options = {}) {
         ? options.timeoutMs
         : DEFAULT_TIMEOUT_MS;
     const fetchImpl = options.fetchImpl || fetch;
+    const shouldProbeCompaction = options.probeCompaction !== false;
     const canaryMsg = makeCanary('KILO');
     const canaryTool = makeCanary('ZULU');
     const reqBase = { apiKey, timeoutMs, fetchImpl, signal: options.signal };
@@ -545,6 +743,20 @@ export async function probeTarget(target, options = {}) {
         sendResponses(gateway, target.fullModel, [{ role: 'user', content: 'Reply with ONLY: ALIVE' }], reqBase),
         sendResponses(gateway, target.fullModel, buildMessageProbe(turns, canaryMsg), { ...reqBase, canary: canaryMsg }),
     ]);
+    const maybeProbeCompaction = async () => {
+        if (!shouldProbeCompaction)
+            return undefined;
+        if (!live.ok) {
+            return {
+                verdict: 'unknown',
+                supported: false,
+                status: live.status,
+                ms: 0,
+                reason: 'Skipped because 1-turn liveness probe failed',
+            };
+        }
+        return probeNativeCompaction(target, options);
+    };
     const base = {
         providerId: target.providerId,
         providerName: target.providerName,
@@ -555,23 +767,29 @@ export async function probeTarget(target, options = {}) {
     };
     // Gateway pre-check may reject 100+ turns with HTTP 400 even while the upstream backend is 503.
     if (messages.turnLimitError) {
-        return { ...base, verdict: 'capped', recommendFold: true, reason: messages.error || `Rejected at ${turns} message turns` };
+        const nativeCompaction = await maybeProbeCompaction();
+        return { ...base, nativeCompaction, verdict: 'capped', recommendFold: true, reason: messages.error || `Rejected at ${turns} message turns` };
     }
     if (live.status === 401 || live.status === 403 || messages.status === 401 || messages.status === 403) {
-        return { ...base, verdict: 'auth_error', recommendFold: null, reason: live.error || messages.error || 'Authentication failed' };
+        const nativeCompaction = await maybeProbeCompaction();
+        return { ...base, nativeCompaction, verdict: 'auth_error', recommendFold: null, reason: live.error || messages.error || 'Authentication failed' };
     }
     if (!live.ok) {
-        return { ...base, verdict: 'unavailable', recommendFold: null, reason: live.error || '1-turn liveness probe failed' };
+        const nativeCompaction = await maybeProbeCompaction();
+        return { ...base, nativeCompaction, verdict: 'unavailable', recommendFold: null, reason: live.error || '1-turn liveness probe failed' };
     }
     if (!messages.ok) {
+        const nativeCompaction = await maybeProbeCompaction();
         if (messages.status === 400 || messages.status === 422) {
-            return { ...base, verdict: 'capped', recommendFold: true, reason: messages.error || `HTTP ${messages.status} at ${turns} message turns` };
+            return { ...base, nativeCompaction, verdict: 'capped', recommendFold: true, reason: messages.error || `HTTP ${messages.status} at ${turns} message turns` };
         }
-        return { ...base, verdict: 'unavailable', recommendFold: null, reason: messages.error || `Unexpected failure at ${turns} message turns` };
+        return { ...base, nativeCompaction, verdict: 'unavailable', recommendFold: null, reason: messages.error || `Unexpected failure at ${turns} message turns` };
     }
     if (!messages.recalled) {
+        const nativeCompaction = await maybeProbeCompaction();
         return {
             ...base,
+            nativeCompaction,
             verdict: 'truncated',
             recommendFold: true,
             reason: `Returned 200 at ${turns} message turns but failed to recall turn-1 codeword (got: ${messages.text || 'empty'})`,
@@ -582,16 +800,18 @@ export async function probeTarget(target, options = {}) {
         tools: PING_TOOLS,
         canary: canaryTool,
     });
+    const nativeCompaction = await maybeProbeCompaction();
     if (tools.turnLimitError || (!tools.ok && (tools.status === 400 || tools.status === 422))) {
-        return { ...base, tools, verdict: 'capped', recommendFold: true, reason: tools.error || `Rejected at ${turns} tool calls` };
+        return { ...base, tools, nativeCompaction, verdict: 'capped', recommendFold: true, reason: tools.error || `Rejected at ${turns} tool calls` };
     }
     if (!tools.ok) {
-        return { ...base, tools, verdict: 'unavailable', recommendFold: null, reason: tools.error || `Unexpected failure at ${turns} tool calls` };
+        return { ...base, tools, nativeCompaction, verdict: 'unavailable', recommendFold: null, reason: tools.error || `Unexpected failure at ${turns} tool calls` };
     }
     if (!tools.recalled) {
         return {
             ...base,
             tools,
+            nativeCompaction,
             verdict: 'truncated',
             recommendFold: true,
             reason: `Returned 200 at ${turns} tool calls but failed to recall turn-1 codeword (got: ${tools.text || 'empty'})`,
@@ -600,6 +820,7 @@ export async function probeTarget(target, options = {}) {
     return {
         ...base,
         tools,
+        nativeCompaction,
         verdict: 'uncapped',
         recommendFold: false,
         reason: `Passed ${turns} message turns and ${turns} tool calls with turn-1 recall intact`,

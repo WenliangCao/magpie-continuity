@@ -77,6 +77,17 @@ function formatStep(step, expectRecall = false) {
         return `400 TURN_LIMIT (${step.ms}ms)`;
     return step.status ? `ERR ${step.status} (${step.ms}ms)` : `ERR (${step.ms}ms)`;
 }
+function formatCompact(nc) {
+    if (!nc)
+        return '-';
+    switch (nc.verdict) {
+        case 'supported': return `NATIVE_OK (${nc.ms}ms)`;
+        case 'magpie_summary': return 'MAGPIE_ONLY';
+        case 'replay_failed': return 'REPLAY_FAIL';
+        case 'unsupported': return nc.status ? `NO (${nc.status})` : 'NO';
+        case 'unknown': return 'UNKNOWN';
+    }
+}
 function formatVerdict(r) {
     switch (r.verdict) {
         case 'capped': return 'CAPPED (+ fold)';
@@ -118,9 +129,12 @@ async function runProbe(dir, flags) {
     }
     else {
         for (const r of results) {
-            console.log(`  ${r.providerId.padEnd(14)} ${r.fullModel.padEnd(28)} | 1-turn: ${formatStep(r.live).padEnd(16)} | ${r.turns}-msg: ${formatStep(r.messages, true).padEnd(21)} | ${r.turns}-tool: ${formatStep(r.tools, true).padEnd(18)} | ${formatVerdict(r)}`);
+            console.log(`  ${r.providerId.padEnd(14)} ${r.fullModel.padEnd(28)} | 1-turn: ${formatStep(r.live).padEnd(16)} | ${r.turns}-msg: ${formatStep(r.messages, true).padEnd(21)} | ${r.turns}-tool: ${formatStep(r.tools, true).padEnd(18)} | compact: ${formatCompact(r.nativeCompaction).padEnd(16)} | ${formatVerdict(r)}`);
             if (r.verdict !== 'uncapped') {
                 console.log(`    ↳ ${r.reason}`);
+            }
+            if (r.nativeCompaction && r.nativeCompaction.verdict !== 'unknown') {
+                console.log(`    ↳ compact: ${r.nativeCompaction.reason}`);
             }
         }
         console.log(`\nRecommended foldProviders: ${JSON.stringify(recommended)}`);

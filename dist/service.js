@@ -207,7 +207,8 @@ code { font-family: var(--magpie-code, ui-monospace, Menlo, monospace); font-siz
 .banner.warn { background: color-mix(in srgb, var(--warn) 12%, transparent); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
 .status { font-size: 12.5px; color: var(--muted); min-height: 18px; }
 .pill { display: inline-block; font-size: 11px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); margin-left: 4px; vertical-align: middle; }
-.pill.accent { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+.pill.native { color: var(--ok); background: color-mix(in srgb, var(--ok) 13%, transparent); border-color: color-mix(in srgb, var(--ok) 40%, transparent); font-weight: 600; }
+.reason.ok { color: var(--ok); }
 
 /* Visual settings controls */
 .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 10px; }
@@ -475,7 +476,7 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
       probing: '检测中…',
       refresh: '刷新渠道',
       useRec: '按检测结果更新勾选',
-      note: '说明：默认自动选用每家供应商最新 GPT 模型（多模型时可下拉切换）；仅发 1 轮存活 + N 轮极短消息 + N 次极短工具调用（含首轮口令校验），绕过本插件折叠，单次约 1.5k–5k 输入 token。',
+      note: '说明：默认自动选用每家供应商最新 GPT 模型（多模型时可下拉切换）；检测包含 1 轮存活 + N 轮消息 + N 次工具调用（含首轮口令校验），并同步做 /v1/responses/compact 云端原生压缩闭环回放校验——仅实测通过的供应商会标出「原生压缩」标签。',
       thFold: '纳入折叠',
       thProvider: '供应商',
       thModel: '探测模型（自动最新）',
@@ -491,7 +492,12 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
       vAuth: '鉴权失败 · 保持原状',
       vUnavail: '暂不可用 · 保持原状',
       unlisted: '未列出',
-      nativeComp: 'native压缩',
+      nativeComp: '原生压缩',
+      cmpSupported: '云端原生压缩：已实测支持（闭环回放校验通过）',
+      cmpMagpie: '云端原生压缩：不支持（仅返回 magpie1 文本摘要）',
+      cmpReplayFail: (reason) => '云端原生压缩：回放校验失败（' + reason + '）',
+      cmpUnsupported: (st) => '云端原生压缩：不支持' + (st ? '（HTTP ' + st + '）' : ''),
+      cmpUnknown: (reason) => '云端原生压缩：未确认（' + reason + '）',
       latestTag: '最新',
       foldAllTip: '当前为全局折叠模式；勾选任意渠道会切换为精准白名单模式',
       hSettings: '插件全部设置',
@@ -552,7 +558,7 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
       probing: 'Probing…',
       refresh: 'Refresh',
       useRec: 'Apply probe recommendations',
-      note: 'Each provider auto-selects its newest GPT model (changeable via dropdown when multiple exist) and receives 1 liveness turn + N short messages + N short tool calls with turn-1 canary recall (~1.5k–5k input tokens, bypassing folding).',
+      note: 'Each provider auto-selects its newest GPT model (changeable via dropdown when multiple exist), runs 1 liveness turn + N messages + N tool calls with turn-1 canary recall, and performs a closed-loop /v1/responses/compact + sealed replay check—only verified providers display the "native compact" badge.',
       thFold: 'Fold',
       thProvider: 'Provider',
       thModel: 'Probe model (auto newest)',
@@ -569,6 +575,11 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
       vUnavail: 'Unavailable · Keep',
       unlisted: 'unlisted',
       nativeComp: 'native compact',
+      cmpSupported: 'Cloud native compact: verified (sealed replay recall passed)',
+      cmpMagpie: 'Cloud native compact: unsupported (returned magpie1 text summary)',
+      cmpReplayFail: (reason) => 'Cloud native compact: replay failed (' + reason + ')',
+      cmpUnsupported: (st) => 'Cloud native compact: unsupported' + (st ? ' (HTTP ' + st + ')' : ''),
+      cmpUnknown: (reason) => 'Cloud native compact: unverified (' + reason + ')',
       latestTag: 'newest',
       foldAllTip: 'Currently in fold-all mode; checking any provider switches to selective allowlist mode',
       hSettings: 'All Plugin Settings',
@@ -877,10 +888,11 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
         pill.textContent = t.unlisted;
         tdProv.append(pill);
       }
-      if (target.nativeCompaction) {
+      if (r?.nativeCompaction?.supported) {
         const pill = document.createElement('span');
-        pill.className = 'pill accent';
+        pill.className = 'pill native';
         pill.textContent = t.nativeComp;
+        pill.title = r.nativeCompaction.reason || t.cmpSupported;
         tdProv.append(pill);
       }
 
@@ -930,6 +942,18 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
         reason.className = 'reason';
         reason.textContent = r.reason;
         tdVerdict.append(reason);
+      }
+      if (r?.nativeCompaction) {
+        const nc = r.nativeCompaction;
+        const cmpEl = document.createElement('span');
+        cmpEl.className = nc.supported ? 'reason ok' : 'reason';
+        if (nc.verdict === 'supported') cmpEl.textContent = t.cmpSupported;
+        else if (nc.verdict === 'magpie_summary') cmpEl.textContent = t.cmpMagpie;
+        else if (nc.verdict === 'replay_failed') cmpEl.textContent = t.cmpReplayFail(nc.reason);
+        else if (nc.verdict === 'unsupported') cmpEl.textContent = t.cmpUnsupported(nc.status);
+        else cmpEl.textContent = t.cmpUnknown(nc.reason);
+        if (nc.reason) cmpEl.title = nc.reason;
+        tdVerdict.append(cmpEl);
       }
 
       tr.append(tdCb, tdProv, tdModel, tdLive, tdMsg, tdTool, tdVerdict);

@@ -9,6 +9,7 @@ import {execFile} from 'node:child_process'
 import {promisify} from 'node:util'
 const execFileAsync = promisify(execFile)
 import {
+  buildCompactProbe,
   buildMessageProbe,
   buildToolProbe,
   discoverAllTargets,
@@ -16,6 +17,7 @@ import {
   isTurnLimitError,
   mergeFoldProviders,
   pickBestGPTModel,
+  probeNativeCompaction,
   probeTarget,
   sortGPTModelsDesc,
 } from '../dist/probe.js'
@@ -39,8 +41,9 @@ function jsonError(status, payload) {
 }
 
 function extractCanary(input) {
-  const first = String(input?.[0]?.content || '')
-  const m = first.match(/\b(?:KILO|ZULU)-[0-9A-F]{4}\b/)
+  const first = input?.[0]?.content
+  const text = Array.isArray(first) ? first.map(p => p?.text || '').join(' ') : String(first || '')
+  const m = text.match(/\b(?:KILO|ZULU|CMP)-[0-9A-F]{4}\b/)
   return m ? m[0] : ''
 }
 
@@ -187,23 +190,38 @@ test('probeTarget classifies uncapped, capped (msg/tool/precheck), truncated, au
     models: ['gpt-6.3-astra'],
   })
 
-  // 1. Uncapped: passes 1-turn, 105-msg (recalls canary), 105-tool (recalls canary)
+  // 1. Uncapped: passes 1-turn, 105-msg (recalls canary), 105-tool (recalls canary) + native compact closed-loop
   let calls = 0
+  let sealedToken = ''
   const uncapped = await probeTarget(target('clean'), {
     gateway: 'http://127.0.0.1:9',
     turns: 105,
-    fetchImpl: async (_url, init) => {
+    fetchImpl: async (url, init) => {
       calls++
       const body = JSON.parse(String(init.body))
+      if (String(url).endsWith('/v1/responses/compact')) {
+        sealedToken = extractCanary(body.input)
+        return jsonResponse({
+          id: 'resp_cmp_1',
+          object: 'response.compaction',
+          output: [{type: 'compaction', id: 'cmp_1', encrypted_content: `gAAAAAB_sealed_${sealedToken}`}],
+        })
+      }
       if (body.input.length === 1) return sseResponse('ALIVE', 12)
+      if (body.input[0]?.type === 'compaction') {
+        const dec = String(body.input[0].encrypted_content || '').replace('gAAAAAB_sealed_', '')
+        return sseResponse(dec, 120)
+      }
       return sseResponse(extractCanary(body.input), body.tools ? 3445 : 1509)
     },
   })
-  assert.equal(calls, 3)
+  assert.equal(calls, 5)
   assert.equal(uncapped.verdict, 'uncapped')
   assert.equal(uncapped.recommendFold, false)
   assert.equal(uncapped.messages.recalled, true)
   assert.equal(uncapped.tools?.recalled, true)
+  assert.equal(uncapped.nativeCompaction?.verdict, 'supported')
+  assert.equal(uncapped.nativeCompaction?.supported, true)
 
   // 2. Capped at message pre-check even while 1-turn is 503 (xingchi behavior)
   const precheckCapped = await probeTarget(target('xingchi'), {
@@ -218,12 +236,17 @@ test('probeTarget classifies uncapped, capped (msg/tool/precheck), truncated, au
   assert.equal(precheckCapped.verdict, 'capped')
   assert.equal(precheckCapped.recommendFold, true)
   assert.equal(precheckCapped.tools, undefined)
+  assert.equal(precheckCapped.nativeCompaction?.verdict, 'unknown')
+  assert.equal(precheckCapped.nativeCompaction?.supported, false)
 
   // 3. Passes messages but capped on tool calls
   const toolCapped = await probeTarget(target('toolcap'), {
     gateway: 'http://127.0.0.1:9',
     turns: 105,
-    fetchImpl: async (_url, init) => {
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/v1/responses/compact')) {
+        return jsonError(404, {error: {message: 'Not found'}})
+      }
       const body = JSON.parse(String(init.body))
       if (body.input.length === 1) return sseResponse('ALIVE', 12)
       if (!body.tools) return sseResponse(extractCanary(body.input), 1509)
@@ -233,12 +256,15 @@ test('probeTarget classifies uncapped, capped (msg/tool/precheck), truncated, au
   assert.equal(toolCapped.verdict, 'capped')
   assert.equal(toolCapped.recommendFold, true)
   assert.equal(toolCapped.tools?.turnLimitError, true)
+  assert.equal(toolCapped.nativeCompaction?.verdict, 'unsupported')
+  assert.equal(toolCapped.nativeCompaction?.supported, false)
 
   // 4. Silent truncation: returns 200 but forgets turn-1 codeword
   const truncated = await probeTarget(target('silent'), {
     gateway: 'http://127.0.0.1:9',
     turns: 105,
-    fetchImpl: async (_url, init) => {
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/v1/responses/compact')) return jsonError(400, {error: {message: 'compact unsupported'}})
       const body = JSON.parse(String(init.body))
       if (body.input.length === 1) return sseResponse('ALIVE', 12)
       return sseResponse('I do not see a codeword in the conversation.', 400)
@@ -270,6 +296,105 @@ test('probeTarget classifies uncapped, capped (msg/tool/precheck), truncated, au
   assert.deepEqual(merged, ['down', 'legacy', 'silent', 'xingchi'])
 })
 
+test('probeNativeCompaction verifies closed-loop replay and rejects magpie1, replay failures, and unsupported relays', async () => {
+  const target = {
+    providerId: 'relay',
+    providerName: 'Relay',
+    model: 'gpt-6.3-astra',
+    fullModel: 'relay/gpt-6.3-astra',
+    unlisted: false,
+    nativeCompaction: false,
+    models: ['gpt-6.3-astra'],
+  }
+
+  // buildCompactProbe puts canary in turn 1 with structured input_text/output_text items
+  const items = buildCompactProbe('CMP-ABCD')
+  assert.equal(items.length, 6)
+  assert.equal(extractCanary(items), 'CMP-ABCD')
+
+  // 1. Genuine cloud native compaction: returns sealed item AND replay recalls canary without plaintext history
+  let replaySawOnlyCompaction = false
+  const ok = await probeNativeCompaction(target, {
+    gateway: 'http://127.0.0.1:9',
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init.body))
+      if (String(url).endsWith('/v1/responses/compact')) {
+        const token = extractCanary(body.input)
+        return jsonResponse({
+          id: 'resp_c1',
+          output: [
+            body.input[0], // even if upstream echoes a plaintext item, probe MUST strip it before replay
+            {type: 'compaction', id: 'cmp_1', encrypted_content: `gAAAAAB_token_${token}`},
+          ],
+        })
+      }
+      replaySawOnlyCompaction = body.input.length === 2 && body.input[0].type === 'compaction'
+      const dec = String(body.input[0].encrypted_content || '').replace('gAAAAAB_token_', '')
+      return sseResponse(dec, 90)
+    },
+  })
+  assert.equal(replaySawOnlyCompaction, true)
+  assert.equal(ok.verdict, 'supported')
+  assert.equal(ok.supported, true)
+  assert.equal(ok.recalled, true)
+
+  // 2. Magpie text summary (magpie1:...) is NOT counted as cloud native compaction
+  const magpieOnly = await probeNativeCompaction(target, {
+    gateway: 'http://127.0.0.1:9',
+    fetchImpl: async () => jsonResponse({
+      id: 'resp_c2',
+      output: [{type: 'compaction', id: 'cmp_2', encrypted_content: 'magpie1:aGVsbG8='}],
+    }),
+  })
+  assert.equal(magpieOnly.verdict, 'magpie_summary')
+  assert.equal(magpieOnly.supported, false)
+
+  // 3. Sealed item returned, but replay fails (e.g. cross-pool key mismatch -> 400 invalid encrypted_content)
+  const replayErr = await probeNativeCompaction(target, {
+    gateway: 'http://127.0.0.1:9',
+    fetchImpl: async url => {
+      if (String(url).endsWith('/v1/responses/compact')) {
+        return jsonResponse({output: [{type: 'compaction', id: 'cmp_3', encrypted_content: 'gAAAAAB_opaque'}]})
+      }
+      return jsonError(400, {error: {message: 'invalid encrypted_content'}})
+    },
+  })
+  assert.equal(replayErr.verdict, 'replay_failed')
+  assert.equal(replayErr.supported, false)
+
+  // 4. Sealed item returned, replay returns 200 but forgets vault token
+  const replayAmnesia = await probeNativeCompaction(target, {
+    gateway: 'http://127.0.0.1:9',
+    fetchImpl: async url => {
+      if (String(url).endsWith('/v1/responses/compact')) {
+        return jsonResponse({output: [{type: 'compaction', id: 'cmp_4', encrypted_content: 'gAAAAAB_opaque'}]})
+      }
+      return sseResponse('I do not know any token.', 80)
+    },
+  })
+  assert.equal(replayAmnesia.verdict, 'replay_failed')
+  assert.equal(replayAmnesia.supported, false)
+  assert.equal(replayAmnesia.recalled, false)
+
+  // 5. Unsupported (404 / 403 / 400 / 502)
+  for (const status of [400, 403, 404, 502]) {
+    const unsup = await probeNativeCompaction(target, {
+      gateway: 'http://127.0.0.1:9',
+      fetchImpl: async () => jsonError(status, {error: {message: `HTTP ${status}`}}),
+    })
+    assert.equal(unsup.verdict, 'unsupported')
+    assert.equal(unsup.supported, false)
+  }
+
+  // 6. Transient (429 / 503) -> unknown
+  const rateLim = await probeNativeCompaction(target, {
+    gateway: 'http://127.0.0.1:9',
+    fetchImpl: async () => jsonError(429, {error: {message: 'rate limit'}}),
+  })
+  assert.equal(rateLim.verdict, 'unknown')
+  assert.equal(rateLim.supported, false)
+})
+
 test('probe service enforces CSRF/Host/Origin, auto-picks newest GPT models, supports overrides and full visual options save', async t => {
   const root = mkdtempSync(join(tmpdir(), 'continuity-svc-'))
   t.after(() => rmSync(root, {recursive: true, force: true}))
@@ -299,9 +424,20 @@ test('probe service enforces CSRF/Host/Origin, auto-picks newest GPT models, sup
     fetchImpl: async (url, init) => {
       if (String(url).endsWith('/v1/models')) return jsonResponse({data: []})
       const body = JSON.parse(String(init.body))
+      if (String(url).endsWith('/v1/responses/compact')) {
+        if (body.model.startsWith('clean/')) {
+          const token = extractCanary(body.input)
+          return jsonResponse({output: [{type: 'compaction', id: 'cmp_clean', encrypted_content: `gAAAAAB_${token}`}]})
+        }
+        return jsonError(404, {error: {message: 'compact not supported'}})
+      }
       if (body.input.length === 1) {
         probedModels.push(body.model)
         return sseResponse('ALIVE', 12)
+      }
+      if (body.input[0]?.type === 'compaction') {
+        const dec = String(body.input[0].encrypted_content || '').replace('gAAAAAB_', '')
+        return sseResponse(dec, 100)
       }
       if (body.model.startsWith('capped/')) {
         return jsonError(400, {error: {code: 'session_turn_limit_exceeded', message: '100 model turns limit'}})
@@ -331,6 +467,8 @@ test('probe service enforces CSRF/Host/Origin, auto-picks newest GPT models, sup
   assert.ok(html.includes('tab-probe'))
   assert.ok(html.includes('tab-settings'))
   assert.ok(html.includes("method: 'size'"))
+  assert.ok(html.includes('r?.nativeCompaction?.supported'))
+  assert.ok(!html.includes('if (target.nativeCompaction)'))
   const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/)
   assert.ok(scriptMatch && scriptMatch[1])
   new Script(scriptMatch[1])
@@ -363,6 +501,9 @@ test('probe service enforces CSRF/Host/Origin, auto-picks newest GPT models, sup
   assert.equal(probeRes.status, 200)
   const probeData = await probeRes.json()
   assert.deepEqual(probeData.recommendedFoldProviders, ['capped'])
+  assert.equal(probeData.results.find(r => r.providerId === 'clean').nativeCompaction.supported, true)
+  assert.equal(probeData.results.find(r => r.providerId === 'capped').nativeCompaction.supported, false)
+  assert.equal(probeData.results.find(r => r.providerId === 'capped').nativeCompaction.verdict, 'unsupported')
   assert.ok(probedModels.includes('capped/gpt-6.2-sol'))
   assert.ok(probedModels.includes('clean/gpt-6.1-terra'))
 
@@ -437,9 +578,26 @@ test('CLI setup.js probe works end-to-end against a mock gateway without modifyi
     const chunks = []
     for await (const c of req) chunks.push(c)
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    if (req.url === '/v1/responses/compact') {
+      if (body.model.startsWith('open/')) {
+        const token = extractCanary(body.input)
+        res.writeHead(200, {'content-type': 'application/json'})
+        res.end(JSON.stringify({output: [{type: 'compaction', id: 'cmp_open', encrypted_content: `gAAAAAB_${token}`}]}))
+        return
+      }
+      res.writeHead(404, {'content-type': 'application/json'})
+      res.end(JSON.stringify({error: {message: 'not supported'}}))
+      return
+    }
     if (body.input.length === 1) {
       res.writeHead(200, {'content-type': 'application/json'})
       res.end(JSON.stringify({id: 'r1', status: 'completed', output_text: 'ALIVE', usage: {input_tokens: 10}}))
+      return
+    }
+    if (body.input[0]?.type === 'compaction') {
+      const dec = String(body.input[0].encrypted_content || '').replace('gAAAAAB_', '')
+      res.writeHead(200, {'content-type': 'application/json'})
+      res.end(JSON.stringify({id: 'r_cmp', status: 'completed', output_text: dec, usage: {input_tokens: 80}}))
       return
     }
     if (body.model.startsWith('capped/')) {
@@ -474,5 +632,7 @@ test('CLI setup.js probe works end-to-end against a mock gateway without modifyi
   assert.deepEqual(parsed.recommendedFoldProviders, ['capped'])
   assert.equal(parsed.results.find(r => r.providerId === 'capped').fullModel, 'capped/gpt-6.2-sol')
   assert.equal(parsed.results.find(r => r.providerId === 'capped').verdict, 'capped')
+  assert.equal(parsed.results.find(r => r.providerId === 'capped').nativeCompaction.supported, false)
   assert.equal(parsed.results.find(r => r.providerId === 'open').verdict, 'uncapped')
+  assert.equal(parsed.results.find(r => r.providerId === 'open').nativeCompaction.supported, true)
 })
