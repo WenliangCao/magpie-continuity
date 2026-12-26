@@ -229,7 +229,12 @@ input[type="number"], input[type="text"], select {
 input[type="number"] { width: 82px; }
 input[type="text"] { width: 100%; max-width: 340px; }
 select { max-width: 220px; padding-right: 22px; }
-table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; border-bottom: 1px solid var(--line); padding-bottom: 10px; }
+.tab-btn { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 6px 14px; font-weight: 500; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+.tab-btn[aria-selected="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.tab-panel[hidden] { display: none; }
+.table-wrap { overflow-x: auto; margin-top: 8px; }
+table { width: 100%; border-collapse: collapse; min-width: 680px; }
 th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { font-size: 12px; font-weight: 500; color: var(--muted); white-space: nowrap; }
 code { font-family: var(--magpie-code, ui-monospace, Menlo, monospace); font-size: 12px; }
@@ -293,12 +298,15 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
 
 <div id="scope-banner" class="banner"></div>
 
-<section class="card">
-  <div class="row" style="margin-bottom:6px">
-    <h2 id="h-probe" style="margin:0"></h2>
-    <span class="spacer"></span>
-    <span id="status" class="status" role="status" aria-live="polite"></span>
-  </div>
+<div class="tabs" role="tablist">
+  <button id="tab-probe" class="tab-btn" type="button" role="tab" aria-selected="true"></button>
+  <button id="tab-settings" class="tab-btn" type="button" role="tab" aria-selected="false"></button>
+  <span class="spacer"></span>
+  <span id="status" class="status" role="status" aria-live="polite"></span>
+</div>
+
+<section id="panel-probe" class="card tab-panel">
+  <h2 id="h-probe"></h2>
   <div class="row">
     <label for="turns-input" id="lbl-turns"></label>
     <input id="turns-input" type="number" min="20" max="500" value="105">
@@ -307,23 +315,25 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
     <button id="btn-use-rec" type="button" disabled></button>
   </div>
   <p id="probe-note" class="muted" style="font-size:12px;margin:8px 0 6px"></p>
-  <table>
-    <thead>
-      <tr>
-        <th id="th-fold"></th>
-        <th id="th-provider"></th>
-        <th id="th-model"></th>
-        <th id="th-live"></th>
-        <th id="th-msg"></th>
-        <th id="th-tool"></th>
-        <th id="th-verdict"></th>
-      </tr>
-    </thead>
-    <tbody id="tbody"></tbody>
-  </table>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th id="th-fold"></th>
+          <th id="th-provider"></th>
+          <th id="th-model"></th>
+          <th id="th-live"></th>
+          <th id="th-msg"></th>
+          <th id="th-tool"></th>
+          <th id="th-verdict"></th>
+        </tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
 </section>
 
-<section class="card">
+<section id="panel-settings" class="card tab-panel" hidden>
   <h2 id="h-settings"></h2>
   <p id="settings-sub" class="muted" style="font-size:12px"></p>
 
@@ -470,10 +480,36 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
     }
   });
 
+  // Report document height to Magpie parent host so the plugin iframe auto-expands instead of clipping.
+  let lastHeight = -1;
+  function reportSize() {
+    if (window.parent === window) return;
+    const h = Math.ceil(document.documentElement.getBoundingClientRect().height);
+    if (h > 0 && h !== lastHeight) {
+      lastHeight = h;
+      window.parent.postMessage({magpie: 1, method: 'size', params: {height: h}}, '*');
+    }
+  }
+  if (typeof ResizeObserver === 'function') {
+    let roGuard = false;
+    const ro = new ResizeObserver(() => {
+      if (!roGuard) {
+        roGuard = true;
+        setTimeout(() => { roGuard = false; }, 0);
+      }
+      reportSize();
+    });
+    ro.observe(document.documentElement);
+    if (document.body) ro.observe(document.body);
+  }
+  window.addEventListener('resize', reportSize);
+
   const I18N = {
     zh: {
       title: '长聊续航 · 探测与可视化设置',
       sub: '自动用各供应商最新 GPT 模型实测是否卡 100 轮限制，并在此页可视化管理全部插件参数，无需手改 JSON。',
+      tabProbe: '上游轮数探测',
+      tabSettings: '插件全部设置',
       hProbe: '上游 100 轮限制探测',
       turns: '测试轮数',
       probe: '检测所有上游',
@@ -549,6 +585,8 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
     en: {
       title: 'Continuity · Probe & Visual Settings',
       sub: 'Auto-probe each provider with its newest GPT model for 100-turn caps and configure every plugin option visually—no JSON editing required.',
+      tabProbe: 'Turn-Limit Probe',
+      tabSettings: 'All Plugin Settings',
       hProbe: 'Upstream 100-Turn Limit Probe',
       turns: 'Probe turns',
       probe: 'Probe all providers',
@@ -634,6 +672,7 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
   let state = {targets: [], knownProviders: [], options: {}, results: {}, recommended: null};
   let selectedModels = {};
   let draft = null;
+  let activeTab = 'probe';
   let busy = false;
   let tokenTaken = false;
   const csrf = () => document.querySelector('meta[name="continuity-token"]')?.content || '';
@@ -740,6 +779,8 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
     const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
     set('h-title', t.title);
     set('h-sub', t.sub);
+    set('tab-probe', t.tabProbe);
+    set('tab-settings', t.tabSettings);
     set('h-probe', t.hProbe);
     set('lbl-turns', t.turns);
     set('btn-probe', busy ? t.probing : t.probe);
@@ -1079,11 +1120,21 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
     document.getElementById('btn-add-text-provider').disabled = busy;
   }
 
+  function renderTabs() {
+    const isProbe = activeTab === 'probe';
+    document.getElementById('tab-probe').setAttribute('aria-selected', isProbe ? 'true' : 'false');
+    document.getElementById('tab-settings').setAttribute('aria-selected', isProbe ? 'false' : 'true');
+    document.getElementById('panel-probe').hidden = !isProbe;
+    document.getElementById('panel-settings').hidden = isProbe;
+  }
+
   function renderAll() {
     renderStatic();
+    renderTabs();
     renderBanner();
     renderTable();
     renderSettings();
+    requestAnimationFrame(reportSize);
   }
 
   function setStatus(msg) {
@@ -1183,6 +1234,17 @@ pre.json-preview { margin: 8px 0 0; padding: 10px; border-radius: 7px; backgroun
   }
 
   // Wire up events
+  document.getElementById('tab-probe').addEventListener('click', () => {
+    activeTab = 'probe';
+    renderTabs();
+    requestAnimationFrame(reportSize);
+  });
+  document.getElementById('tab-settings').addEventListener('click', () => {
+    activeTab = 'settings';
+    renderTabs();
+    requestAnimationFrame(reportSize);
+  });
+  document.getElementById('adv-details').addEventListener('toggle', () => requestAnimationFrame(reportSize));
   document.getElementById('btn-probe').addEventListener('click', runProbe);
   document.getElementById('btn-refresh').addEventListener('click', loadState);
   document.getElementById('btn-use-rec').addEventListener('click', () => {
