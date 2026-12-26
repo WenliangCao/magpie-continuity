@@ -21,7 +21,7 @@ import {
   probeTarget,
   sortGPTModelsDesc,
 } from '../dist/probe.js'
-import {startService} from '../dist/service.js'
+import {createServiceSupervisor, startService} from '../dist/service.js'
 
 function sseResponse(text, inputTokens = 1500) {
   const events = [
@@ -635,4 +635,35 @@ test('CLI setup.js probe works end-to-end against a mock gateway without modifyi
   assert.equal(parsed.results.find(r => r.providerId === 'capped').nativeCompaction.supported, false)
   assert.equal(parsed.results.find(r => r.providerId === 'open').verdict, 'uncapped')
   assert.equal(parsed.results.find(r => r.providerId === 'open').nativeCompaction.supported, true)
+})
+
+test('createServiceSupervisor stays attached during EADDRINUSE and takes over automatically once old host exits', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'continuity-sup-'))
+  t.after(() => rmSync(root, {recursive: true, force: true}))
+  const dir = join(root, 'magpie')
+  mkdirSync(dir)
+  writeFileSync(join(dir, 'providers.json'), JSON.stringify({providers: []}))
+  writeFileSync(join(dir, 'plugins.json'), JSON.stringify({plugins: []}))
+
+  // Simulate an old plugin host still holding the service port while shutting down.
+  const oldHost = await startService({port: 0, dir})
+  const port = oldHost.port
+
+  const sup = await createServiceSupervisor({port, dir, pollMs: 80, initialRetries: 1, retryDelayMs: 30})
+  t.after(() => sup.close())
+  assert.equal(sup.role, 'attached')
+
+  // Simulate old host exiting and releasing the port.
+  await oldHost.close()
+
+  // Supervisor should automatically take over the port within a few poll intervals.
+  const deadline = Date.now() + 3000
+  while (sup.role !== 'owner' && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 50))
+  }
+  assert.equal(sup.role, 'owner')
+
+  const health = await fetch(`http://127.0.0.1:${port}/_continuity/health`)
+  assert.equal(health.status, 200)
+  assert.equal((await health.json()).app, 'magpie-continuity')
 })

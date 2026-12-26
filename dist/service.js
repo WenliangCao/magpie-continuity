@@ -1475,7 +1475,100 @@ export async function startService(cfg = {}) {
         }),
     };
 }
-let active;
+async function isHealthyContinuity(port, fetchImpl = fetch) {
+    try {
+        const r = await fetchImpl(`http://127.0.0.1:${port}/_continuity/health`, {
+            signal: AbortSignal.timeout(1000),
+            redirect: 'error',
+        });
+        if (!r.ok)
+            return false;
+        const j = (await r.json());
+        return j.app === 'magpie-continuity';
+    }
+    catch {
+        return false;
+    }
+}
+export async function createServiceSupervisor(cfg = {}) {
+    const port = cfg.port ?? DEFAULT_PORT;
+    const pollMs = Math.max(50, cfg.pollMs ?? 1000);
+    const initialRetries = Math.max(0, cfg.initialRetries ?? 3);
+    const retryDelayMs = Math.max(20, cfg.retryDelayMs ?? 250);
+    let owned;
+    let attached = false;
+    let stopped = false;
+    let inflight;
+    let lastWarn = '';
+    const attemptBind = async () => {
+        if (stopped || owned)
+            return;
+        if (attached && await isHealthyContinuity(port, cfg.fetchImpl))
+            return;
+        try {
+            const svc = await startService({ ...cfg, port });
+            if (stopped) {
+                await svc.close();
+                return;
+            }
+            owned = svc;
+            attached = false;
+            lastWarn = '';
+            return;
+        }
+        catch (err) {
+            const code = err?.code;
+            if (code === 'EADDRINUSE' && await isHealthyContinuity(port, cfg.fetchImpl)) {
+                attached = true;
+                lastWarn = '';
+                return;
+            }
+            attached = false;
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg !== lastWarn) {
+                lastWarn = msg;
+                console.error('[continuity] probe service could not start:', msg);
+            }
+        }
+    };
+    const ensure = () => {
+        if (stopped || owned)
+            return Promise.resolve();
+        inflight ??= attemptBind().finally(() => { inflight = undefined; });
+        return inflight;
+    };
+    // When Magpie restarts the plugin host after saving options, the exiting host may still
+    // hold the port briefly. Retry quickly before settling into background takeover polling.
+    for (let i = 0; i <= initialRetries && !stopped && !owned; i++) {
+        await ensure();
+        if (owned || stopped || i === initialRetries)
+            break;
+        await new Promise(r => setTimeout(r, retryDelayMs));
+    }
+    const timer = setInterval(() => {
+        if (stopped || owned)
+            return;
+        void ensure();
+    }, pollMs);
+    timer.unref();
+    return {
+        get port() { return owned?.port ?? port; },
+        get role() { return owned ? 'owner' : attached ? 'attached' : 'idle'; },
+        async close() {
+            if (stopped)
+                return;
+            stopped = true;
+            clearInterval(timer);
+            await inflight;
+            const cur = owned;
+            owned = undefined;
+            attached = false;
+            await cur?.close();
+        },
+    };
+}
+let activeSupervisor;
+let activePort;
 // Magpie plugin host entry point (never imported by dist/middleware.js).
 const plugin = {
     id: 'magpie-continuity',
@@ -1485,26 +1578,15 @@ const plugin = {
             console.error('[continuity] invalid service port');
             return {};
         }
-        if (!active) {
-            active = startService({ port }).catch(async (err) => {
-                // Another host instance may already own the same service port.
-                try {
-                    const r = await fetch(`http://127.0.0.1:${port}/_continuity/health`, { signal: AbortSignal.timeout(1000) });
-                    if (r.ok) {
-                        const j = (await r.json());
-                        if (j.app === 'magpie-continuity')
-                            return { port, token: '', close: async () => { } };
-                    }
-                }
-                catch {
-                    // ignore
-                }
-                active = undefined;
-                console.error('[continuity] probe service could not start:', err instanceof Error ? err.message : err);
-                throw err;
-            });
+        if (activeSupervisor && activePort !== port) {
+            await activeSupervisor.close().catch(() => { });
+            activeSupervisor = undefined;
+            activePort = undefined;
         }
-        await active.catch(() => { });
+        if (!activeSupervisor) {
+            activePort = port;
+            activeSupervisor = await createServiceSupervisor({ port });
+        }
         return {};
     },
 };
